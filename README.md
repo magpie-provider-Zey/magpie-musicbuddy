@@ -73,8 +73,9 @@
 | 选项 / 字段 | 位置 | 默认 | 说明 |
 |---|---|---|---|
 | `session-header` | `auth.options`（布尔开关） | `true` | 打开后每个请求带 `x-musicbuddy-session-id`，让同一会话复用上游 thread；关掉便于对比上游的缓存与计费行为 |
-| `timeoutMs` | `auth.options` | `180000` | 对话请求超时（毫秒）；`auth.options` 只收布尔开关，超时在插件常量里设 |
 | `maxConcurrency` | `package.json` 的 `magpie` | `8` | 并发上限 |
+| （常量）`TIMEOUT_MS` | `index.mjs` | `180000` | 对话请求超时（毫秒）；`auth.options` 只收布尔开关，超时放常量 |
+| （常量）`LOGIN_TIMEOUT_MS` | `index.mjs` | `300000` | 浏览器登录等待上限（毫秒） |
 
 ## 安装与测试
 
