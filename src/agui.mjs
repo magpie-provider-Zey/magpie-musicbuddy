@@ -4,18 +4,62 @@ import { randomUUID, createHash } from "node:crypto"
 import {
   PROVIDER, API_BASE, AGUI_BASE, CLIENT_VERSION,
   P_MODELS, P_SESSION_CREATE, P_CHAT, P_RUN_STREAM,
+  CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, CHAT_CATEGORIES, modelEntry, SSE_BODY_IDLE_MS,
+  familyOf, categoryTag,
 } from "./constants.mjs"
 import { mbHeaders, parseMb } from "./credential.mjs"
+import { CODES, errorFrame, codeOfRunError } from "./errors.mjs"
+
+
+// ─── 计费账本 ────────────────────────────────────────────────────────────────
+// 只累计 run_billing_summary 事件里的真实 chargedPoints，不写盘、不含 token。
+// 挂在 globalThis：宿主可能在同一进程里加载两份插件模块（网关与 GUI 测试），
+// 各持一份模块级变量会导致账本分裂。
+const BILLING_KEY = "__musicbuddyBilling"
+const billingLedger = (globalThis[BILLING_KEY] ??= { sessions: new Map(), total: 0, runs: 0 })
+
+export function recordBilling(sessionID, chargedPoints, model) {
+  if (!Number.isFinite(chargedPoints) || chargedPoints <= 0) return
+  billingLedger.total += chargedPoints
+  billingLedger.runs += 1
+  const key = String(sessionID || "default")
+  const prev = billingLedger.sessions.get(key) ?? { points: 0, runs: 0 }
+  prev.points += chargedPoints
+  prev.runs += 1
+  prev.model = model
+  prev.at = Date.now()
+  billingLedger.sessions.delete(key)
+  billingLedger.sessions.set(key, prev)
+  while (billingLedger.sessions.size > 500) {
+    billingLedger.sessions.delete(billingLedger.sessions.keys().next().value)
+  }
+}
+
+export function billingSnapshot() {
+  return { total: billingLedger.total, runs: billingLedger.runs, sessions: billingLedger.sessions.size }
+}
+
+/** 从 SSE 事件里取真实扣分：settled 优先于 pending，同状态取 updatedAt 更新的 */
+export function chargedPointsOf(ev) {
+  if (ev?.type !== "CUSTOM" || ev?.name !== "musicbuddy.run_billing_summary") return null
+  const v = ev.value ?? {}
+  const cp = Number(v.chargedPoints)
+  if (!Number.isFinite(cp) || cp < 0) return null
+  return { points: cp, status: String(v.status ?? ""), updatedAt: Number(v.updatedAt ?? 0) }
+}
 
 const uuid = () => randomUUID().replaceAll("-", "")
 const msgId = () => `message_${uuid()}`
 
 // ─── 模型目录 ────────────────────────────────────────────────────────────────
 /** GET /api/agui/models → magpie models 对象 */
-export async function loadModels(token, fetchImpl = fetch) {
+export async function loadModels(token, accountId = "", fetchImpl = fetch, signal) {
+  // 兼容旧调用 loadModels(token, fetchImpl)
+  if (typeof accountId === "function") { fetchImpl = accountId; accountId = "" }
   const res = await fetchImpl(`${API_BASE}${P_MODELS}`, {
-    headers: mbHeaders(token),
-    signal: AbortSignal.timeout(15_000),
+    headers: mbHeaders(token, accountId),
+    // 宿主放弃列目录时（signal）要能立刻停，别为一个没人要的列表继续等
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
   })
   const { doc, ok, expired, code } = await parseMb(res)
   if (expired) {
@@ -23,34 +67,61 @@ export async function loadModels(token, fetchImpl = fetch) {
     e.signIn = "expired"
     throw e
   }
-  if (!ok || !Array.isArray(doc?.models)) throw new Error(`模型目录异常（code ${code}）`)
+  if (!ok || !Array.isArray(doc?.models)) {
+    const why = code ? `code ${code}` : JSON.stringify(doc ?? {}).slice(0, 200)
+    throw new Error(`模型目录异常：${why}`)
+  }
+
   const models = {}
+  // 同一个 id 会在 text / lyrics 两个类目下各出现一次（实测 15 条 / 10 个唯一 id），
+  // 单价相同但用途不同：**类目进 tag、厂商进 family**，name 保持纯 label。
+  //   旧版把类目拼进 name（"DeepSeek V4.1 Flash · text/lyrics"），GUI 里又长又难认，
+  //   还挡住了按厂商分组 —— GUI 认的是契约 Model.family，name 里塞什么都没用。
+  //
+  // ⚠ category = "music" 的是**作歌模型**（tme-standard / mureka_9.5 / mureka_8），
+  //   走的是作歌端点，放进 chat 列表只会让用户选中后报错。必须过滤掉 ——
+  //   站点自己的模型选择器也只列 7 个（10 减去 3 个 music）。
+  const seenCategory = {}
   for (const m of doc.models) {
     if (!m?.id) continue
-    models[m.id] = {
+    const cat = String(m.category ?? "")
+    if (!CHAT_CATEGORIES.includes(cat)) continue
+    seenCategory[m.id] = seenCategory[m.id] || []
+    if (cat && !seenCategory[m.id].includes(cat)) seenCategory[m.id].push(cat)
+    const cats = seenCategory[m.id]
+    const category = cats.join("/")
+    // ⚠ metrics 实测是数组 [{label, value}]（如 "推理能力/中等"），不是带 contextWindow 的对象。
+    //   读 metrics.contextWindow 永远是 undefined，上下文只能落到常量 CONTEXT_WINDOW。
+    //   平台目录本身不下发窗口大小，1,048,576 来自 context_usage_updated 事件自报。
+    // ⚠ costMultiplier 实测是数字，但仍防御性 Number()：字符串会让 rate 被宿主当非法值丢掉。
+    models[m.id] = modelEntry({
       id: m.id,
-      name: m.label || m.id,
-      context: Number(m.metrics?.contextWindow ?? m.metrics?.context ?? 128000),
-      maxTokens: Number(m.metrics?.maxOutput ?? 32768),
-      // 附加展示字段（magpie 忽略未知字段）
-      category: m.category || "",
+      name: m.label || m.id,   // 纯 label，不带任何后缀
+      category,
+      tag: categoryTag(category),   // "文本" / "歌词" / "文本/歌词"
+      // 上游不下发厂商，按 id 推；推不出就不传，modelEntry 也不会编
+      family: familyOf(m.id) || undefined,
+      context: CONTEXT_WINDOW,
+      output: DEFAULT_MAX_TOKENS,
+      description: m.description || m.description_detail || "",
       availability: m.availability,
       costMultiplier: m.costMultiplier,
-      description: m.description || m.description_detail || "",
-    }
+    })
   }
   return models
 }
 
 // ─── 会话管理 ────────────────────────────────────────────────────────────────
 /** POST /api/agui/sessions/create → session.id（threadId） */
-export async function createSession(token, stateObj, fetchImpl = fetch) {
+export async function createSession(token, stateObj, accountId = "", fetchImpl = fetch, signal) {
+  // 兼容旧调用 createSession(token, stateObj, fetchImpl)
+  if (typeof accountId === "function") { fetchImpl = accountId; accountId = "" }
   // 实测 2026-12-08：body 要裸 state 对象，不是 {state: "..."}（后者 400「state 必须是对象」）
   const res = await fetchImpl(`${API_BASE}${P_SESSION_CREATE}`, {
     method: "POST",
-    headers: mbHeaders(token),
+    headers: mbHeaders(token, accountId),
     body: JSON.stringify(stateObj ?? {}),
-    signal: AbortSignal.timeout(20_000),
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000),
   })
   const { doc, ok, expired, code } = await parseMb(res)
   if (expired) {
@@ -59,7 +130,13 @@ export async function createSession(token, stateObj, fetchImpl = fetch) {
     throw e
   }
   const id = doc?.session?.id ?? doc?.data?.session?.id
-  if (!ok || !id) throw new Error(`创建会话失败（code ${code}）`)
+  if (!ok || !id) {
+    // code 缺席时把响应体带上，否则日志里只有一个空的「code 」没法查
+    const why = code
+      ? `code ${code}`
+      : JSON.stringify(doc ?? {}).slice(0, 200)
+    throw new Error(`创建会话失败：${why}`)
+  }
   return String(id)
 }
 
@@ -69,32 +146,93 @@ export async function createSession(token, stateObj, fetchImpl = fetch) {
  * threadId: AG-UI 会话 id
  * 返回 AG-UI /api/agui/chat 的 body
  */
+/**
+ * 把 OpenAI 的 content（字符串或多段数组）压成 AG-UI 要的**非空字符串**。
+ *
+ * ⚠ 实测（2026-12-08）：AG-UI 的 message.content 必须是字符串，
+ *   传多段数组会 400「当前用户消息 content 必须是非空字符串」。
+ *   所以图片/文件块不能原样转发 —— 必须降级成文字说明，
+ *   否则用户一贴图，整轮请求直接失败，且报错指向 content 而不指向图片，
+ *   极难定位。JSON.stringify 更糟：会把 base64 当正文塞给模型。
+ */
+function flattenContent(content) {
+  if (typeof content === "string") return content
+  if (content == null) return ""
+  if (Array.isArray(content)) {
+    const parts = []
+    for (const p of content) {
+      const t = String(p?.type ?? "")
+      if (t === "text" && typeof p?.text === "string") parts.push(p.text)
+      else if (t === "image_url" || t === "image" || t === "input_image") {
+        parts.push("[图片：本供应商只接受纯文本，图片未发送]")
+      } else if (t === "file" || t === "input_file" || t === "document") {
+        parts.push("[文件：本供应商只接受纯文本，文件未发送]")
+      } else if (typeof p?.text === "string") parts.push(p.text)
+    }
+    return parts.join(String.fromCharCode(10))
+  }
+  if (typeof content === "object" && typeof content.text === "string") return content.text
+  return String(content)
+}
+
 export function openaiToAgui(body, threadId, modelId) {
   const messages = Array.isArray(body?.messages) ? body.messages : []
   const aguiMessages = messages
     .filter((m) => m && m.role !== "system")   // system 指令并入 state，AG-UI messages 只留 user/assistant/tool
-    .map((m) => ({
-      id: String(m.id ?? msgId()),
-      role: m.role === "tool" ? "tool" : m.role === "assistant" ? "assistant" : "user",
-      content: typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? ""),
-      ...(m.tool_call_id ? { toolCallId: m.tool_call_id } : {}),
-    }))
+    .map((m) => {
+      const text = flattenContent(m.content)
+
+      // ⚠ 实测：AG-UI 收 `role: "tool"` 的消息但**不把内容给模型**（模型反问
+      //   「哪个数值」）。agent 带工具历史的对话切到本供应商会静默丢信息。
+      //   所以把 tool 结果与工具调用都压进正文，改用 user 角色。
+      if (m.role === "tool") {
+        const who = m.name ? `${m.name} ` : ""
+        return {
+          id: String(m.id ?? msgId()),
+          role: "user",
+          content: `【工具${who}返回】${text || "(空)"}`,
+        }
+      }
+
+      const calls = Array.isArray(m.tool_calls) ? m.tool_calls.filter((c) => c?.function?.name) : []
+      const callNote = calls.length
+        ? calls.map((c) => `【调用工具 ${c.function.name}(${String(c.function.arguments ?? "").slice(0, 200)})】`).join("")
+        : ""
+
+      return {
+        id: String(m.id ?? msgId()),
+        role: m.role === "assistant" ? "assistant" : "user",
+        // 压成字符串；空内容会给个占位，否则上游 400「content 必须是非空字符串」
+        content: (text + callNote) || "[空消息]",
+      }
+    })
   const systemText = messages.filter((m) => m?.role === "system").map((m) =>
     typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "")
   ).join("\n")
 
   const state = {
-    model_id: modelId || body?.model || "musicbuddy-auto",
+    model_id: modelId || body?.model || DEFAULT_MODEL,
     model_selection: {},   // category key 未确定，交给服务端按 model_id 决策（待登录态抓包补）
   }
   if (systemText) state.system_prompt = systemText
+
+  // OpenAI tools → AG-UI tools。上游实测忽略客户端工具（只跑它自己的 skill_load / websearch），
+  // 但协议层收这三个字段，留着不影响调用，等上游开放就直接受益。
+  const tools = (Array.isArray(body?.tools) ? body.tools : [])
+    .map((t) => {
+      const f = t?.type === "function" && t.function ? t.function : (t?.name ? t : null)
+      if (!f?.name) return null
+      const out = { name: String(f.name), description: String(f.description ?? ""), parameters: f.parameters ?? { type: "object", properties: {} } }
+      return out
+    })
+    .filter(Boolean)
 
   return {
     threadId,
     runId: uuid(),
     messages: aguiMessages,
     state,   // 实测 2026-12-08：必须是对象，stringify 后 chat 返回 400「state 必须是对象」
-    tools: [],
+    tools,
     context: [],
     forwardedProps: { clientRuntime: "magpie", clientCapabilities: [] },
   }
@@ -112,28 +250,91 @@ const chunk = (id, model, delta, finish = null, usage = null) => ({
 })
 
 /** 解析 AG-UI SSE 帧（data: <json>\n\n）为事件对象生成器 */
-export async function* parseAguiSSE(bodyStream) {
+/**
+ * 从可读流里按 SSE 帧产出事件对象。
+ *
+ * 三处容易静默出错的地方，这里都处理了：
+ *
+ * ① **UTF-8 跨 chunk 切断**。中文一个字符 3 字节，可能被切在两个 chunk 之间。
+ *    必须用 TextDecoder 的 stream 模式，否则每个边界都会出乱码 ——
+ *    而且是间歇性的，测试里很难复现。
+ *
+ * ② **空闲看门狗**。上游 SSE 连上后长时间不发数据，有两种可能：模型在长思考，
+ *    或者连接已经死了。没有看门狗的话，第二种情况会让请求挂到天荒地老，
+ *    用户只看到「一直在加载」。这里按「多久没收到任何字节」判定，不是按总时长。
+ *
+ * ③ **结尾没有 \n\n**。上游正常结束但最后一帧没补空行时，那帧不能被丢掉。
+ *    旧代码只在 buf.trim() 时处理，用 \n 结尾的合法帧会漏。
+ */
+export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS } = {}) {
   const reader = bodyStream.getReader()
   const decoder = new TextDecoder("utf-8", { fatal: false })
   let buf = ""
+
+  // 空闲看门狗。关键点：**只有真实 data 帧才续期**。
+  // 纯心跳（`: keepalive`）到达也会让 read() 返回，若按「收到字节」续期，
+  // 上游挂死但持续发心跳的流永远不会触发 —— 那正是看门狗该抓的情况。
+  let timer = null
+  let idle = null
+  const armIdle = () => {
+    if (!(idleMs > 0)) return
+    clearTimeout(timer)
+    const p = new Promise((_, reject) => {
+      timer = setTimeout(
+        () => reject(Object.assign(new Error(`上游 ${Math.round(idleMs / 1000)} 秒没有推送任何数据`), { idle: true })),
+        idleMs,
+      )
+    })
+    p.catch(() => {})   // 竞速没消费时不要变成 unhandled rejection
+    idle = p
+  }
+  armIdle()
+
+  // 解析一帧；无 data 行返回 null（注释/心跳），坏 JSON 返回 undefined
+  const decodeFrame = (part) => {
+    const dataLines = part
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith("data:"))
+      .map((l) => l.slice(5).replace(/^ /, ""))
+    if (!dataLines.length) return null
+    const payload = dataLines.join("\n").trim()
+    if (!payload || payload === "[DONE]") return null
+    try { return JSON.parse(payload) } catch { return undefined }
+  }
+
   try {
     while (true) {
-      const { done, value } = await reader.read()
+      const { done, value } = idleMs > 0
+        ? await Promise.race([reader.read(), idle])
+        : await reader.read()
       if (done) break
+
+      // stream 模式：中文一个字符 3 字节，可能被切在两个 chunk 之间
       buf += decoder.decode(value, { stream: true })
-      let parts = buf.split(/\n\n/)
+      const parts = buf.split(/\r?\n\r?\n/)
       buf = parts.pop() ?? ""
+
+      let sawData = false
       for (const part of parts) {
-        const dataLines = part.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).replace(/^ /, ""))
-        if (!dataLines.length) continue
-        try { yield JSON.parse(dataLines.join("\n")) } catch { /* 忽略坏帧 */ }
+        const ev = decodeFrame(part)
+        if (ev === null) continue
+        sawData = true
+        if (ev !== undefined) yield ev
       }
+      if (sawData) armIdle()
     }
+
+    // 流结束：冲掉 decoder 残留的半个字符，再处理最后一段（可能没有结尾空行）
+    buf += decoder.decode()
     if (buf.trim()) {
-      const dataLines = buf.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).replace(/^ /, ""))
-      if (dataLines.length) { try { yield JSON.parse(dataLines.join("\n")) } catch {} }
+      const ev = decodeFrame(buf)
+      if (ev) yield ev
     }
   } finally {
+    clearTimeout(timer)
+    // RUN_ERROR / RUN_FINISHED 让调用方提前 break 时上游连接还开着 ——
+    // 不取消就是一条半开连接，上游继续算、继续扣积分。
+    try { await reader.cancel() } catch {}
     try { reader.releaseLock() } catch {}
   }
 }
@@ -142,44 +343,85 @@ export async function* parseAguiSSE(bodyStream) {
  * 把 AG-UI 上游 Response 翻译成 OpenAI SSE Response（流式）
  * 必须在 loader.fetch 里调用（magpie 期望 OpenAI 协议）
  */
-export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`, wantUsage = true }) {
+export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`, wantUsage = true, sessionID = "" }) {
   const enc = new TextEncoder()
   const stream = new ReadableStream({
     async start(controller) {
       let finished = false
       let sawContent = false
+      let usedInput = 0
+      let text = ""
+      // 真实扣分来自 run_billing_summary（settled 优先）
+      let billing = null
+      // 上游只给 usedInputTokens，输出侧一个数都没有。报 0 等于告诉 agent
+      // 这一轮没消耗上下文，长会话的记账会越滚越偏 —— 给一个有下界的估计值。
+      const usageOf = () => {
+        if (!wantUsage) return null
+        const completion = text ? Math.max(1, Math.ceil(text.length / 1.5)) : 0
+        return {
+          prompt_tokens: usedInput,
+          completion_tokens: completion,
+          total_tokens: usedInput + completion,
+          // 扩展：真实扣分（上游 run_billing_summary 的 chargedPoints）。
+          // magpie 忽略未知字段，但排障与对账时能看到钱花在哪。
+          ...(billing ? { charged_points: billing.points, billing_status: billing.status } : {}),
+        }
+      }
       try {
         for await (const ev of parseAguiSSE(upstream.body)) {
           const t = ev?.type
           if (t === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
             sawContent = true
+            text += ev.delta
             controller.enqueue(enc.encode(sseFrame(chunk(id, model, { content: ev.delta }))))
           } else if (t === "REASONING_MESSAGE_CONTENT" && typeof ev.delta === "string") {
+            text += ev.delta
             controller.enqueue(enc.encode(sseFrame(chunk(id, model, { reasoning_content: ev.delta }))))
           } else if (t === "RUN_ERROR") {
             controller.enqueue(enc.encode(sseFrame({
               ...chunk(id, model, {}, "stop"),
-              error: { message: ev.message || ev.code || "上游运行错误", type: "upstream_error", code: ev.code },
+              ...errorFrame(ev.message || ev.code || "上游运行错误", codeOfRunError(ev.code, ev.message)),
             })))
             finished = true
             break
+          } else if (t === "CUSTOM") {
+            // 平台自报的账单与上下文用量（实测事件名）
+            const name = String(ev?.name ?? "")
+            if (name === "context_usage_updated") {
+              const n = Number(ev?.value?.usedInputTokens)
+              if (Number.isFinite(n) && n > 0) usedInput = n
+            }
+            const cp = chargedPointsOf(ev)
+            if (cp) {
+              // settled 优先；同状态取 updatedAt 更新的
+              if (!billing || cp.status === "settled" || cp.updatedAt >= (billing.updatedAt ?? 0)) billing = cp
+              recordBilling(sessionID, cp.points, model)
+            }
           } else if (t === "RUN_FINISHED") {
-            const usage = wantUsage ? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } : null
-            controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop", usage))))
+            controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop", usageOf()))))
             finished = true
             break
           }
-          // CUSTOM / TOOL_CALL / ACTIVITY / STATE_* 等：magpie 侧无对应结构，忽略
+          // TOOL_CALL / ACTIVITY / STATE_* 等：上游工具在服务端执行，magpie 侧无对应结构，忽略
         }
         if (!finished) {
-          controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop",
-            wantUsage ? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } : null))))
+          // 上游没发 RUN_FINISHED 就断了：这是**被截断**，不是正常结束。
+          // 翻译成 stop 会让 agent 以为回答完整，用户看到半截话却没有任何错误提示。
+          controller.enqueue(enc.encode(sseFrame({
+            ...chunk(id, model, {}, "stop", usageOf()),
+            ...errorFrame(
+              sawContent
+                ? "上游流被截断：收到部分内容后连接中断，没有 RUN_FINISHED"
+                : "上游没有返回任何内容就结束了",
+              CODES.upstreamTimeout,
+            ),
+          })))
         }
         controller.enqueue(enc.encode("data: [DONE]\n\n"))
       } catch (e) {
         controller.enqueue(enc.encode(sseFrame({
-          ...chunk(id, model, {}, "stop"),
-          error: { message: `AG-UI 流解析失败：${e?.message ?? e}`, type: "stream_error" },
+          ...chunk(id, model, {}, "stop", usageOf()),
+          ...errorFrame(`AG-UI 流解析失败：${e?.message ?? e}`, CODES.upstreamTimeout),
         })))
         controller.enqueue(enc.encode("data: [DONE]\n\n"))
       } finally {
@@ -198,28 +440,69 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
 }
 
 /** 非流式：聚合 AG-UI SSE → chat.completion JSON */
-export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid()}` }) {
+export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid()}`, sessionID = "" }) {
   let content = ""
   let reasoning = ""
   let error = null
+  let usedInput = 0
+  let finished = false
+  let billing = null
+  try {
   for await (const ev of parseAguiSSE(upstream.body)) {
     const t = ev?.type
     if (t === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") content += ev.delta
     else if (t === "REASONING_MESSAGE_CONTENT" && typeof ev.delta === "string") reasoning += ev.delta
-    else if (t === "RUN_ERROR") error = ev.message || ev.code || "上游运行错误"
+    else if (t === "RUN_ERROR") error = { message: ev.message || ev.code || "上游运行错误", code: codeOfRunError(ev.code, ev.message) }
+    else if (t === "RUN_FINISHED") finished = true
+    else if (t === "CUSTOM") {
+      const name = String(ev?.name ?? "")
+      if (name === "context_usage_updated") {
+        const n = Number(ev?.value?.usedInputTokens)
+        if (Number.isFinite(n) && n > 0) usedInput = n
+      }
+      const cp = chargedPointsOf(ev)
+      if (cp) {
+        if (!billing || cp.status === "settled" || cp.updatedAt >= (billing.updatedAt ?? 0)) billing = cp
+        recordBilling(sessionID, cp.points, model)
+      }
+    }
+  }
+  } catch (e) {
+    // 读流被取消 / 中途断开：返回 Response，别把异常抛给宿主
+    const aborted = e?.name === "AbortError"
+    return new Response(JSON.stringify({
+      error: {
+        message: aborted ? "请求已取消" : `读取上游流失败：${e?.message ?? e}`,
+        type: "error",
+        code: aborted ? CODES.invalidRequest : CODES.upstreamTimeout,
+        status: aborted ? 499 : 504,
+      },
+    }), { status: aborted ? 499 : 504, headers: { "content-type": "application/json" } })
   }
   if (error) {
-    return new Response(JSON.stringify({ error: { message: error, type: "upstream_error" } }), {
-      status: 502, headers: { "content-type": "application/json" },
+    const status = error.code === CODES.auditBlocked ? 400 : 502
+    return new Response(JSON.stringify({ error: { message: error.message, type: "upstream_error", code: error.code, status } }), {
+      status, headers: { "content-type": "application/json" },
     })
+  }
+  if (!finished && !content && !reasoning) {
+    return new Response(JSON.stringify({
+      error: { message: "上游没有返回任何内容就结束了", type: "upstream_error", code: CODES.upstreamTimeout, status: 504 },
+    }), { status: 504, headers: { "content-type": "application/json" } })
   }
   const message = { role: "assistant", content }
   if (reasoning) message.reasoning_content = reasoning
+  const completion = (content || reasoning) ? Math.max(1, Math.ceil((content + reasoning).length / 1.5)) : 0
   return new Response(JSON.stringify({
     id, object: "chat.completion", created: Math.floor(Date.now() / 1000), model,
     choices: [{ index: 0, message, finish_reason: "stop" }],
-    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    usage: {
+      prompt_tokens: usedInput,
+      completion_tokens: completion,
+      total_tokens: usedInput + completion,
+      ...(billing ? { charged_points: billing.points, billing_status: billing.status } : {}),
+    },
   }), { status: 200, headers: { "content-type": "application/json" } })
 }
 
-export { uuid }
+export { uuid, flattenContent }
