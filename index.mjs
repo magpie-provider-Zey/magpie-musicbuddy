@@ -22,7 +22,7 @@ import {
   verifyToken, parseMb,
 } from "./src/credential.mjs"
 import {
-  loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson
+  loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson, prefetchAguiStart
 } from "./src/agui.mjs"
 import { browserTokenLogin } from "./src/browser-login.mjs"
 import { todayConsumption, dailyUsageWindow } from "./src/daily-usage.mjs"
@@ -236,18 +236,19 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
       return errorResponse(msg, CODES.upstreamError)
     }
 
-    const aguiBody = openaiToAgui(parsed, threadId, model)
+    const postChat = (body) => fetchWithRetry(`${API_BASE}${P_CHAT}`, {
+      method: "POST",
+      headers: mbHeaders(creds.token, creds.accountId),
+      body: JSON.stringify(body),
+      // ⚠ 必须把调用方的 signal 一并带上：用户点「停止」时宿主会 abort 它。
+      //   只给 timeout 的话，上游会继续跑完整轮 —— 继续扣积分，用户却以为停了。
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]) : AbortSignal.timeout(TIMEOUT_MS),
+      redirect: "error",
+    }, { signal })
+
     let upstream
     try {
-      upstream = await fetchWithRetry(`${API_BASE}${P_CHAT}`, {
-        method: "POST",
-        headers: mbHeaders(creds.token, creds.accountId),
-        body: JSON.stringify(aguiBody),
-        // ⚠ 必须把调用方的 signal 一并带上：用户点「停止」时宿主会 abort 它。
-        //   只给 timeout 的话，上游会继续跑完整轮 —— 继续扣积分，用户却以为停了。
-        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]) : AbortSignal.timeout(TIMEOUT_MS),
-        redirect: "error",
-      }, { signal })
+      upstream = await postChat(openaiToAgui(parsed, threadId, model))
     } catch (e) {
       // 用户主动停止 ≠ 上游超时。报成 504 会让 agent 去重试一次用户已经放弃的请求。
       if (signal?.aborted) {
@@ -296,6 +297,27 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
       // 既不是 SSE 也不是 JSON：多半是网关错误页，别把它当模型回答
       return errorResponse(`MusicBuddy 返回了非预期内容（content-type: ${ct || "无"}）：${text.slice(0, 200)}`, CODES.upstreamError)
     }
+
+    // 平台偶发：流开头还没出任何正文就回 RUN_ERROR code=safety_revoke（和空 threadId
+    // 被风控误伤是同一种判）—— 这类零产出拦截用新 run 在同一 thread 重发一次常能过。
+    // 每请求最多重试一次：真违规第二次仍被拦，照常交回 audit_blocked（400），不重复扣分。
+    let pre = await prefetchAguiStart(upstream)
+    if (pre.retry && !signal?.aborted) {
+      let again = null
+      try {
+        again = await postChat(openaiToAgui(parsed, threadId, model))
+        const act = again.headers?.get?.("content-type") ?? ""
+        if (again.ok && act.includes("event-stream")) {
+          try { await pre.upstream.body?.cancel?.() } catch {}
+          pre = { retry: false, upstream: again }
+        } else {
+          try { await again.body?.cancel?.() } catch {}
+        }
+      } catch {
+        // 重试请求自身失败：保留首流，如实报 audit_blocked
+      }
+    }
+    upstream = pre.upstream
 
     const sid = sessionID || conversationKey
     return wantStream

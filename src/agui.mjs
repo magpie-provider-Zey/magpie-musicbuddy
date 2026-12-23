@@ -340,6 +340,63 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS } = 
 }
 
 /**
+ * 预读 AG-UI 流开头几帧，判断是否属于「零产出 safety_revoke」。
+ *
+ * 平台偶发：流一开头直接 RUN_ERROR code=safety_revoke，一个字的正文都没出。
+ * 和空 threadId 被风控误伤一样，这类判罚换一个新 run（新 runId、同一 thread）
+ * 重发一次常能过；真违规时第二次仍是 safety_revoke，照常交回 audit_blocked。
+ *
+ * 返回 { retry, upstream }：
+ *   retry     true 表示首个有效事件就是零产出 safety_revoke（且 codeOfRunError 判为 audit_blocked）
+ *   upstream  new Response(SSE)：已读的帧原样吐回、再接着读上游。重试预算用完后
+ *             直接把 retry 为真的那个 response 交给翻译层，照样产出 audit_blocked
+ */
+export async function prefetchAguiStart(upstream, opts) {
+  const it = parseAguiSSE(upstream.body, opts)[Symbol.asyncIterator]()
+  const buffered = []
+  const enc = new TextEncoder()
+  let retry = false
+  let err = null
+  try {
+    while (true) {
+      const r = await it.next()
+      if (r.done) break
+      buffered.push(r.value)
+      const ev = r.value
+      const t = ev?.type
+      const produced = (t === "TEXT_MESSAGE_CONTENT" || t === "REASONING_MESSAGE_CONTENT")
+        && typeof ev.delta === "string" && ev.delta.length > 0
+      if (produced || t === "RUN_FINISHED") break
+      if (t === "RUN_ERROR") {
+        retry = codeOfRunError(ev.code, ev.message) === CODES.auditBlocked
+        break
+      }
+    }
+  } catch (e) {
+    err = e
+  }
+  if (retry) {
+    try { await it.return?.() } catch {}
+  }
+  // 单测直接拿这个返回值喂翻译层，所以无论重试与否都把已读的帧原样吐回、再接着读上游；
+  // 预读期间出错时，把缓冲吐完后再抛同一个错
+  const body = new ReadableStream({
+    async pull(controller) {
+      if (buffered.length) { controller.enqueue(enc.encode(sseFrame(buffered.shift()))); return }
+      if (retry) { controller.close(); return }
+      if (err) { const e = err; err = null; controller.error(e); return }
+      try {
+        const r = await it.next()
+        if (r.done) { controller.close(); return }
+        controller.enqueue(enc.encode(sseFrame(r.value)))
+      } catch (e) { controller.error(e) }
+    },
+    cancel() { try { return it.return?.() } catch { /* 生成器已结束 */ } },
+  })
+  return { retry, upstream: new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } }) }
+}
+
+/**
  * 把 AG-UI 上游 Response 翻译成 OpenAI SSE Response（流式）
  * 必须在 loader.fetch 里调用（magpie 期望 OpenAI 协议）
  */

@@ -949,6 +949,112 @@ test("契约: 400 不重试（重试没有意义）", async () => {
   }
 })
 
+test("契约: 零产出 safety_revoke 换新 run 重试一次即成功", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  const { threadCache } = _internal
+  threadCache.clear()
+  const chatBodies = []
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) {
+      return new Response(JSON.stringify({ ok: true, session: { id: "sid-retry" } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    chatBodies.push(JSON.parse(init.body))
+    if (chatBodies.length === 1) {
+      return new Response(
+        'data: {"type":"RUN_STARTED"}\n\ndata: {"type":"RUN_ERROR","code":"safety_revoke","message":"当前内容生成异常，请调整后重新发起"}\n\n',
+        { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    return new Response('data: {"type":"TEXT_MESSAGE_CONTENT","delta":"好歌词"}\n\ndata: {"type":"RUN_FINISHED"}\n\n',
+      { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const ld = await p.auth.loader(async () => ({ access: "token:tokR1", metadata: { token: "tokR1", accountId: "9101", uid: "9101" } }))
+    const r = await ld.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "m", stream: true, messages: [{ role: "user", content: "写一首关于夏天的歌" }] }),
+    })
+    const text = await r.text()
+    assert.equal(chatBodies.length, 2, `应发出 2 个 run，实际 ${chatBodies.length}`)
+    assert.notEqual(chatBodies[0].runId, chatBodies[1].runId, "重试必须是新 run（新 runId）")
+    assert.equal(chatBodies[0].threadId, chatBodies[1].threadId, "重试沿用同一 thread")
+    assert.match(text, /好歌词/)
+    assert.ok(!text.includes("audit_blocked"), "重试成功后不应再带 audit_blocked")
+  } finally {
+    globalThis.fetch = origFetch
+    threadCache.clear()
+  }
+})
+
+test("契约: 连续 safety_revoke 只重试一次，仍报 audit_blocked", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  const { threadCache } = _internal
+  threadCache.clear()
+  let chats = 0
+  const sse = 'data: {"type":"RUN_ERROR","code":"safety_revoke","message":"当前内容生成异常，请调整后重新发起"}\n\n'
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) {
+      return new Response(JSON.stringify({ ok: true, session: { id: "sid-retry2" } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    chats++
+    return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const ld = await p.auth.loader(async () => ({ access: "token:tokR2", metadata: { token: "tokR2", accountId: "9102", uid: "9102" } }))
+    const req = { method: "POST", body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "违规内容" }] }) }
+    // 流式
+    const rs = await ld.fetch("http://x/v1/chat/completions", req)
+    const ts = await rs.text()
+    assert.equal(chats, 2, `每请求只重试一次，应打 2 次上游，实际 ${chats}`)
+    assert.match(ts, /audit_blocked/)
+    // 非流式：同样只重试一次，仍是 400 audit_blocked
+    chats = 0
+    const rj = await ld.fetch("http://x/v1/chat/completions", req)
+    assert.equal(chats, 2, `非流式也只重试一次，实际 ${chats}`)
+    assert.equal(rj.status, 400)
+    const d = await rj.json()
+    assert.equal(d.error.code, "audit_blocked")
+  } finally {
+    globalThis.fetch = origFetch
+    threadCache.clear()
+  }
+})
+
+test("契约: 已出正文后的 safety_revoke 不重试（不是零产出）", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  const { threadCache } = _internal
+  threadCache.clear()
+  let chats = 0
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) {
+      return new Response(JSON.stringify({ ok: true, session: { id: "sid-retry3" } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    chats++
+    return new Response(
+      'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"半句"}\n\ndata: {"type":"RUN_ERROR","code":"safety_revoke","message":"当前内容生成异常"}\n\n',
+      { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const ld = await p.auth.loader(async () => ({ access: "token:tokR3", metadata: { token: "tokR3", accountId: "9103", uid: "9103" } }))
+    const r = await ld.fetch("http://x/v1/chat/completions", {
+      method: "POST", body: JSON.stringify({ model: "m", stream: true, messages: [{ role: "user", content: "继续写" }] }),
+    })
+    await r.text()
+    assert.equal(chats, 1, `已出正文不该重试，实际打了 ${chats} 次`)
+  } finally {
+    globalThis.fetch = origFetch
+    threadCache.clear()
+  }
+})
+
 test("契约: 错误信息不回显凭据", () => {
   const { redact } = errors
   const tok = "abcdef1234567890abcdef1234567890"

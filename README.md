@@ -6,7 +6,7 @@
 
 ### 把 MusicBuddy 的 AG-UI 对话翻译成 OpenAI 接口：浏览器/令牌登录、账号模型目录、积分余额与每日登录核对，自动签到静默代领。
 
-[![version](https://img.shields.io/badge/version-0.1.6-111111)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.1.7-111111)](CHANGELOG.md)
 [![channel](https://img.shields.io/badge/channel-AG--UI-2f81f7)](#通道)
 [![models](https://img.shields.io/badge/models-1M%20context-6ea8fe)](#模型目录)
 [![license](https://img.shields.io/badge/license-MIT-111111)](LICENSE)

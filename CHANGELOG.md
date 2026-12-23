@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.7
+
+### Fixed
+- **零产出 `safety_revoke` 自动换新 run 重试一次**。平台偶发在流开头、一个字的正文都没出时回
+  `RUN_ERROR code=safety_revoke`（与空 `threadId` 被误伤同类）。现在预热流开头几帧：若是零产出的
+  `safety_revoke`，用新的 `runId` 在同一 thread 重发一次（每请求上限一次）。真违规时第二次仍被拦，
+  照常回 `audit_blocked`（400）；已出正文后的拦截不重试。
+
 ## 0.1.6
 
 ### Changed
