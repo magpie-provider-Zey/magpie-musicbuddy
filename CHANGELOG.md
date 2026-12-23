@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.6
+
+### Changed
+- 迁入组织 `magpie-provider-Zey/magpie-musicbuddy`（原 `Zey0829/magpie-musicbuddy`，上游 `nircikt/magpie-musicbuddy`）；`package.json` 补 repository/homepage/bugs 指向新地址，补齐 `assets/icon.png`、`NOTICE.md`、bohr 风格 README；`files` 白名单加入 `assets`、`NOTICE.md`。
+- 版本号升到 0.1.6（相对 0.1.5 只改了打包与仓库元数据，`index.mjs`/`src/**`/`test.mjs` 未动）。
+
 ## 0.1.5
 
 ### Added
@@ -34,7 +40,7 @@
   导致本机有效登录态在整合后报「缺账号 ID」、`quota musicbuddy` 返回 error。
   修复：`credsOf` 回退链补上顶层 `auth.accountId`。64 单测（+2 迁移回归）通过。
 
-## 0.2.0
+## 0.2.0-draft — 已并入 0.1.4（非发布版本）
 
 ### Fixed
 - **缺少或错误的 `X-Account-Id` 不再被报成「登录失效」**。`/user/info` 不需要这个头，所以

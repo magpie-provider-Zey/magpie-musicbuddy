@@ -1,6 +1,6 @@
 {
   "name": "magpie-musicbuddy",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "magpie provider plugin for MusicBuddy (Tencent Music AI creation platform) — AG-UI reverse proxy",
   "type": "module",
   "main": "index.mjs",
@@ -15,7 +15,9 @@
     "CHANGELOG.md",
     "LICENSE",
     "registry-entry.json",
-    "AGENTS.md"
+    "AGENTS.md",
+    "assets",
+    "NOTICE.md"
   ],
   "keywords": [
     "magpie",
@@ -28,6 +30,14 @@
   "license": "MIT",
   "engines": {
     "node": "^22.19.0 || >=24.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/magpie-provider-Zey/magpie-musicbuddy.git"
+  },
+  "homepage": "https://github.com/magpie-provider-Zey/magpie-musicbuddy#readme",
+  "bugs": {
+    "url": "https://github.com/magpie-provider-Zey/magpie-musicbuddy/issues"
   },
   "magpie": {
     "name": "MusicBuddy",
