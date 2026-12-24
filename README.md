@@ -6,7 +6,7 @@
 
 ### 把 MusicBuddy 的 AG-UI 对话翻译成 OpenAI 接口：浏览器/令牌登录、账号模型目录、积分余额与每日登录核对，自动签到静默代领。
 
-[![version](https://img.shields.io/badge/version-0.1.7-111111)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.1.8-111111)](CHANGELOG.md)
 [![channel](https://img.shields.io/badge/channel-AG--UI-2f81f7)](#通道)
 [![models](https://img.shields.io/badge/models-1M%20context-6ea8fe)](#模型目录)
 [![license](https://img.shields.io/badge/license-MIT-111111)](LICENSE)
@@ -46,6 +46,8 @@
 | `wenqu` | 文曲 | 腾讯音乐 | 1,048,576（`1M`） | 32,768 | 0.1x |
 
 - 模型 id 与分类以服务端下发为准，仓库不写死清单；过滤器只排除 `category: "music"` 的作歌模型。
+- 模型会输出思考过程：流式走 `reasoning_content` 增量，非流式 `message.reasoning_content`；能力位声明 `reasoning: true`（`variants` 留空，上游不接客户端思考档）。客户端工具调用仍不生效，`tool_call: false`。
+- 上游报错（非 2xx / 业务错误 / 流内 `RUN_ERROR`）带 `x-magpie-error-model` 头与 `error.model` 字段（发往上游的模型 id），非 2xx 消息里也带 `model_id=`。
 - `limit.context` / `limit.output` 同时写两套形状，config 路径与 `provider.models` 路径都能读到窗口和倍率。
 - 每次调用的输入 token 基线约 26,100（平台在服务端注入自己的系统提示，与消息长度无关）；宿主看到的 `prompt_tokens` 偏大属于正常。
 

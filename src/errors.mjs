@@ -61,18 +61,24 @@ export function redact(text, secrets = []) {
 /**
  * @param {string} message 必须保留上游原文（可加中文前缀），不许只写「服务异常」
  * @param {string} code    CODES 里的值
- * @param {{status?: number, signIn?: "kept"|"expired"|"renewed"}} [opts]
+ * @param {{status?: number, signIn?: "kept"|"expired"|"renewed", model?: string}} [opts]
  */
-export function errorResponse(message, code = CODES.upstreamError, { status, signIn = "kept" } = {}) {
+export function errorResponse(message, code = CODES.upstreamError, { status, signIn = "kept", model } = {}) {
   const st = Number(status) || STATUS_OF[code] || 502
+  const m = String(model ?? "").trim()
   return new Response(JSON.stringify({
-    error: { message: String(message ?? ""), type: "error", code, status: st },
+    error: {
+      message: String(message ?? ""), type: "error", code, status: st,
+      ...(m ? { model: m } : {}),
+    },
   }), {
     status: st,
     headers: {
       "content-type": "application/json",
       // 非登录问题的 401 必须带 kept，否则宿主会把账号永久标成要重新登录
       ...(signIn ? { "x-magpie-sign-in": signIn } : {}),
+      // 400/404/429 等上游失败要能追到发往上游的 model_id
+      ...(m ? { "x-magpie-error-model": m } : {}),
     },
   })
 }
@@ -100,13 +106,15 @@ export function fromNetworkError(e) {
 }
 
 /** 流式错误帧：ERROR-CODES R6 要求帧里同时带 code 和 status */
-export function errorFrame(message, code = CODES.upstreamTimeout, { status } = {}) {
+export function errorFrame(message, code = CODES.upstreamTimeout, { status, model } = {}) {
+  const m = String(model ?? "").trim()
   return {
     error: {
       message: String(message ?? ""),
       type: "upstream_error",
       code,
       status: Number(status) || STATUS_OF[code] || 504,
+      ...(m ? { model: m } : {}),
     },
   }
 }

@@ -214,6 +214,9 @@ test("契约: provider.models 返回值原样当 Model 用，必须有 api + cap
     // 上游不收客户端工具：声明 false，免得宿主塞 tools 再等一个永远不来的 tool_calls
     assert.equal(caps.toolcall, false)
     assert.equal(m.tool_call, false)
+    // 上游流式发 REASONING_MESSAGE_CONTENT、非流式带 reasoning_content（2026-12-24 复测）
+    assert.equal(caps.reasoning, true)
+    assert.equal(m.reasoning, true)
   }
 })
 
@@ -1209,4 +1212,65 @@ test("SSE: 真实 data 帧续期，不误杀长回答", async () => {
   await run.catch(() => {})
   // 总时长超过 idleMs，但一直在来数据 ⇒ 不该超时
   assert.ok(got.length >= 3, `应持续收到帧，实际 ${got.length}`)
+})
+
+// ─── 模型 id 排查补丁（2026-12-24）─────────────────────────────────────────
+test("错误出口: errorResponse / errorFrame 带模型 id", async () => {
+  const res = errors.errorResponse("bad", errors.CODES.invalidRequest, { model: "ds-v4.1-flash-official" })
+  assert.equal(res.headers.get("x-magpie-error-model"), "ds-v4.1-flash-official")
+  const doc = await res.json()
+  assert.equal(doc.error.model, "ds-v4.1-flash-official")
+  const plain = errors.errorResponse("bad", errors.CODES.invalidRequest)
+  assert.equal(plain.headers.get("x-magpie-error-model"), null)
+  assert.equal((await plain.json()).error.model, undefined)
+  const frame = errors.errorFrame("oops", errors.CODES.upstreamTimeout, { model: "glm-5.3" })
+  assert.equal(frame.error.model, "glm-5.3")
+  assert.equal(errors.errorFrame("oops").error.model, undefined)
+})
+
+test("错误出口: 上游非 2xx 带发往上游的 model_id", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  const { threadCache } = _internal
+  threadCache.clear()
+  const sent = []
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) {
+      return new Response(JSON.stringify({ ok: true, session: { id: "sid-err" } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    sent.push(JSON.parse(init.body).state.model_id)
+    return new Response(JSON.stringify({ ok: false, error: { type: "invalid_request", message: "messages 必须是非空数组" } }), { status: 400 })
+  }
+  try {
+    const ld = await p.auth.loader(async () => ({ access: "token:t", metadata: { token: "t", accountId: "9201" } }))
+    const r = await ld.fetch("http://x/v1/chat/completions", {
+      method: "POST", body: JSON.stringify({ model: "ds-v4.1-flash-official", messages: [] }),
+    })
+    assert.equal(r.status, 400)
+    assert.equal(sent[0], "ds-v4.1-flash-official")
+    assert.equal(r.headers.get("x-magpie-error-model"), "ds-v4.1-flash-official")
+    const d = await r.json()
+    assert.equal(d.error.model, "ds-v4.1-flash-official")
+    assert.match(d.error.message, /model_id=ds-v4\.1-flash-official/)
+  } finally {
+    globalThis.fetch = origFetch
+    threadCache.clear()
+  }
+})
+
+test("错误出口: 流内 RUN_ERROR 与非流式错误带模型 id", async () => {
+  const sseErr = 'data: {"type":"RUN_ERROR","code":"safety_revoke","message":"当前内容生成异常"}\n\n'
+  const streamOut = await translateAguiStream(new Response(sseErr), { model: "m-stream" }).text()
+  const frames = streamOut.split(/\n\n+/).map((s) => s.trim())
+    .filter((s) => s && s !== "data: [DONE]")
+    .map((s) => JSON.parse(s.replace(/^data:\s*/, "")))
+  const errFrame = frames.find((f) => f.error)
+  assert.ok(errFrame, "流里应有错误帧")
+  assert.equal(errFrame.error.model, "m-stream")
+  const jsonRes = await translateAguiJson(new Response(sseErr), { model: "m-json" })
+  assert.equal(jsonRes.headers.get("x-magpie-error-model"), "m-json")
+  const doc = await jsonRes.json()
+  assert.equal(doc.error.model, "m-json")
 })

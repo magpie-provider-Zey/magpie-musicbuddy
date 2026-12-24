@@ -437,7 +437,7 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
           } else if (t === "RUN_ERROR") {
             controller.enqueue(enc.encode(sseFrame({
               ...chunk(id, model, {}, "stop"),
-              ...errorFrame(ev.message || ev.code || "上游运行错误", codeOfRunError(ev.code, ev.message)),
+              ...errorFrame(ev.message || ev.code || "上游运行错误", codeOfRunError(ev.code, ev.message), { model }),
             })))
             finished = true
             break
@@ -471,6 +471,7 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
                 ? "上游流被截断：收到部分内容后连接中断，没有 RUN_FINISHED"
                 : "上游没有返回任何内容就结束了",
               CODES.upstreamTimeout,
+              { model },
             ),
           })))
         }
@@ -478,7 +479,7 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
       } catch (e) {
         controller.enqueue(enc.encode(sseFrame({
           ...chunk(id, model, {}, "stop", usageOf()),
-          ...errorFrame(`AG-UI 流解析失败：${e?.message ?? e}`, CODES.upstreamTimeout),
+          ...errorFrame(`AG-UI 流解析失败：${e?.message ?? e}`, CODES.upstreamTimeout, { model }),
         })))
         controller.enqueue(enc.encode("data: [DONE]\n\n"))
       } finally {
@@ -533,19 +534,44 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
         type: "error",
         code: aborted ? CODES.invalidRequest : CODES.upstreamTimeout,
         status: aborted ? 499 : 504,
+        ...(model ? { model } : {}),
       },
-    }), { status: aborted ? 499 : 504, headers: { "content-type": "application/json" } })
+    }), {
+      status: aborted ? 499 : 504,
+      headers: {
+        "content-type": "application/json",
+        ...(model ? { "x-magpie-error-model": model } : {}),
+      },
+    })
   }
   if (error) {
     const status = error.code === CODES.auditBlocked ? 400 : 502
-    return new Response(JSON.stringify({ error: { message: error.message, type: "upstream_error", code: error.code, status } }), {
-      status, headers: { "content-type": "application/json" },
+    return new Response(JSON.stringify({
+      error: {
+        message: error.message, type: "upstream_error", code: error.code, status,
+        ...(model ? { model } : {}),
+      },
+    }), {
+      status,
+      headers: {
+        "content-type": "application/json",
+        ...(model ? { "x-magpie-error-model": model } : {}),
+      },
     })
   }
   if (!finished && !content && !reasoning) {
     return new Response(JSON.stringify({
-      error: { message: "上游没有返回任何内容就结束了", type: "upstream_error", code: CODES.upstreamTimeout, status: 504 },
-    }), { status: 504, headers: { "content-type": "application/json" } })
+      error: {
+        message: "上游没有返回任何内容就结束了", type: "upstream_error", code: CODES.upstreamTimeout, status: 504,
+        ...(model ? { model } : {}),
+      },
+    }), {
+      status: 504,
+      headers: {
+        "content-type": "application/json",
+        ...(model ? { "x-magpie-error-model": model } : {}),
+      },
+    })
   }
   const message = { role: "assistant", content }
   if (reasoning) message.reasoning_content = reasoning

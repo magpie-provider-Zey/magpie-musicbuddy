@@ -224,16 +224,16 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     try {
       threadId = await threadFor(creds.token, creds.accountId, sessionID, fetch, signal, conversationKey)
     } catch (e) {
-      if (signal?.aborted) return errorResponse("请求已取消", CODES.invalidRequest, { status: 499 })
+      if (signal?.aborted) return errorResponse("请求已取消", CODES.invalidRequest, { status: 499, model })
       if (e?.signIn === "expired") {
-        return errorResponse(e.message, CODES.sessionExpired, { signIn: "expired" })
+        return errorResponse(e.message, CODES.sessionExpired, { signIn: "expired", model })
       }
       // ⚠ 不能退化去「不带 threadId 继续」：实测空 threadId 时上游回的是
       //   HTTP 200 + RUN_ERROR safety_revoke「当前内容生成异常，请调整后重新发起」——
       //   用户会以为是内容违规，改半天 prompt 也修不好。这里必须硬失败并说清原因。
       const msg = `创建 MusicBuddy 会话失败：${e?.message ?? e}`
       log(msg, "warn")
-      return errorResponse(msg, CODES.upstreamError)
+      return errorResponse(msg, CODES.upstreamError, { model })
     }
 
     const postChat = (body) => fetchWithRetry(`${API_BASE}${P_CHAT}`, {
@@ -252,10 +252,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     } catch (e) {
       // 用户主动停止 ≠ 上游超时。报成 504 会让 agent 去重试一次用户已经放弃的请求。
       if (signal?.aborted) {
-        return errorResponse("请求已取消", CODES.invalidRequest, { status: 499 })
+        return errorResponse("请求已取消", CODES.invalidRequest, { status: 499, model })
       }
       const f = fromNetworkError(e)
-      return errorResponse(f.message, f.code, { status: f.status, signIn: f.signIn })
+      return errorResponse(f.message, f.code, { status: f.status, signIn: f.signIn, model })
     }
 
     if (!upstream.ok) {
@@ -266,12 +266,13 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
         return errorResponse(
           `上游要求 X-Account-Id，当前登录记录里没有可用的账号 ID：${detail.slice(0, 200)}。请用「浏览器登录」重新导入（它会同时抓 token 和 accountId）`,
           CODES.missingAccount,
+          { model },
         )
       }
       if (upstream.status === 401 || upstream.status === 403) {
-        return errorResponse(`上游判定登录失效：${detail.slice(0, 200)}`, CODES.sessionExpired, { signIn: "expired" })
+        return errorResponse(`上游判定登录失效：${detail.slice(0, 200)}`, CODES.sessionExpired, { signIn: "expired", model })
       }
-      return errorResponse(`上游 HTTP ${upstream.status}：${detail.slice(0, 300)}`, codeOfStatus(upstream.status))
+      return errorResponse(`上游 HTTP ${upstream.status}（model_id=${model}）：${detail.slice(0, 300)}`, codeOfStatus(upstream.status), { model })
     }
 
     // 业务码 090001（HTTP 200 但未登录）
@@ -283,19 +284,20 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
       if (doc) {
         const bizCode = String(doc?.code ?? "")
         if (MISSING_ACCOUNT_RE.test(String(doc?.message ?? ""))) {
-          return errorResponse(`上游要求 X-Account-Id：${doc.message}。请用「浏览器登录」重新导入`, CODES.missingAccount)
+          return errorResponse(`上游要求 X-Account-Id：${doc.message}。请用「浏览器登录」重新导入`, CODES.missingAccount, { model })
         }
         if (EXPIRED_CODES.includes(bizCode)) {
-          return errorResponse(`登录已失效（code ${bizCode}）`, CODES.sessionExpired, { signIn: "expired" })
+          return errorResponse(`登录已失效（code ${bizCode}）`, CODES.sessionExpired, { signIn: "expired", model })
         }
         if (doc?.success === false || doc?.ok === false) {
-          return errorResponse(String(doc?.message ?? doc?.msg ?? "上游业务错误"), CODES.upstreamError)
+          const why = String(doc?.message ?? doc?.msg ?? "上游业务错误")
+          return errorResponse(`上游业务错误（model_id=${model}）：${why}`, CODES.upstreamError, { model })
         }
         // 上游直接回了 OpenAI 形状的 JSON（新版可能支持）—— 原样透传
         return new Response(text, { status: 200, headers: { "content-type": "application/json" } })
       }
       // 既不是 SSE 也不是 JSON：多半是网关错误页，别把它当模型回答
-      return errorResponse(`MusicBuddy 返回了非预期内容（content-type: ${ct || "无"}）：${text.slice(0, 200)}`, CODES.upstreamError)
+      return errorResponse(`MusicBuddy 返回了非预期内容（content-type: ${ct || "无"}）：${text.slice(0, 200)}`, CODES.upstreamError, { model })
     }
 
     // 平台偶发：流开头还没出任何正文就回 RUN_ERROR code=safety_revoke（和空 threadId

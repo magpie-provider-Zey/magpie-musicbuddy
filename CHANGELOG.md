@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.8
+
+### Fixed
+- **`reasoning` 能力位改回 `true`**。旧值是按早期探测写死的 `false`，但上游流式会发
+  `REASONING_MESSAGE_CONTENT`、非流式 `message` 带 `reasoning_content`（2026-12-24 经 3426
+  实发复测，非流式与流式均带思考内容）。顶层 `reasoning` 与 `capabilities.reasoning`
+  同步改为 `true`；`variants` 仍留空（AG-UI 不接客户端思考档）。
+  客户端工具复测仍不注入模型提示（传 `get_weather` 回 `NO_TOOL`），`tool_call` / `toolcall`
+  保持 `false`。
+- **错误出口带上发往上游的模型 id**。`errorResponse` / `errorFrame` 新增 `model` 选项：
+  响应头 `x-magpie-error-model`、JSON `error.model`；上游非 2xx 与业务错误的消息里带
+  `model_id=<发往上游的 id>`，400/404/429 能直接看出是哪个 id 失败。非流式错误响应同样带
+  该头与字段；模型目录 id 本就原样取自上游、原样作为 `state.model_id` 发回，无别名映射改动。
+
 ## 0.1.7
 
 ### Fixed

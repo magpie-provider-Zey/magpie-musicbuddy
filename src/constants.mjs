@@ -169,9 +169,12 @@ export function modelEntry({ id, name, category = "", tag, family, context, outp
     limit: { context: ctx, output: out },
 
     // ── ① config 钩子路径读的顶层平字段 ────────────────────────────
-    reasoning: false,
-    // 上游不收客户端工具（实测：传了也不注入模型提示），声明 false 免得宿主
-    // 把工具塞进请求、再等一个永远不来的 tool_calls
+    // 实测 2026-12-24：上游流式发 REASONING_MESSAGE_CONTENT、非流式 message 带
+    // reasoning_content（旧版按早期探测写成 false，是过时结论）。不声明推理档：
+    // AG-UI 不接客户端 effort，variants 留空。
+    reasoning: true,
+    // 上游不收客户端工具（2026-12-24 复测：传 get_weather 后模型回 NO_TOOL），
+    // 声明 false 免得宿主把工具塞进请求、再等一个永远不来的 tool_calls
     tool_call: false,
     attachment: false,
     modalities: { input: ["text"], output: ["text"] },
@@ -180,7 +183,7 @@ export function modelEntry({ id, name, category = "", tag, family, context, outp
     api: { id, url: `${API_BASE}/api`, npm: SDK },
     capabilities: {
       temperature: true,
-      reasoning: false,
+      reasoning: true,
       attachment: false,
       toolcall: false,
       // 五个模态键必须显式布尔：省掉 image ≠ 不支持，宿主会拿 models.dev 同名模型投票
