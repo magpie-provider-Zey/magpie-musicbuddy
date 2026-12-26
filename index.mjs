@@ -209,6 +209,11 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     const model = publicIdOf(requestedModel)      // 公开 id：2xx 响应回显用
     const upstreamModel = upstreamIdOf(model)     // 上游 raw id：state.model_id 与错误归因用
     const wantStream = parsed.stream === true
+    // 工具桥接：请求带 tools（或带工具历史）时开启，模型正文里的 <client_tool_call>
+    // 会翻成标准 tool_calls（桥接清单已在 openaiToAgui 里写进第一条用户消息）
+    const hasTools = (Array.isArray(parsed.tools) && parsed.tools.length > 0)
+      || (Array.isArray(parsed.messages) && parsed.messages.some((m) =>
+        m?.role === "tool" || (Array.isArray(m?.tool_calls) && m.tool_calls.length > 0)))
 
     // 会话兜底键：首条用户消息。客户端发全量历史时它跨轮不变，
     // 所以同一对话命中同一个上游 thread，不同对话不会撞。
@@ -327,8 +332,8 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
 
     const sid = sessionID || conversationKey
     return wantStream
-      ? translateAguiStream(upstream, { model, wantUsage: true, sessionID: sid })
-      : translateAguiJson(upstream, { model, sessionID: sid })
+      ? translateAguiStream(upstream, { model, wantUsage: true, sessionID: sid, toolBridge: hasTools })
+      : translateAguiJson(upstream, { model, sessionID: sid, toolBridge: hasTools })
   }
 
 

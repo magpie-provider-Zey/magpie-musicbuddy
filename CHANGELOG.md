@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0
+
+### Added
+- **提示词工具桥接（默认开启）**。上游只认平台自己的工具目录，客户端 `tools` 会被静默丢弃
+  （2026-12-24 实发复测回 `NO_TOOL`）。现在请求带 `tools`（或带工具历史）时：把工具清单写成
+  `<client_tools>` 块放进第一条用户消息；模型按约定回复
+  `<client_tool_call>{"name","arguments"}</client_tool_call>`，流式与非流式都解析成标准
+  OpenAI `tool_calls`（`finish_reason: "tool_calls"`）；`role: "tool"` 结果与 assistant
+  `tool_calls` 历史改写成 `<client_tool_result>` / `<client_tool_call>` 文本喂回模型。
+  发往上游的 `tools` 固定为空数组。能力位 `capabilities.toolcall` / `tool_call` 改为 `true`。
+  做法参照同类插件（dia2api / musicbuddy-bridge）。
+
+### Changed
+- **去掉模型卡「文本/歌词」徽章**：不再写类目 `tag`（`tag` 只留给 `<1M` 上下文的 `K` 值）。
+
+### Tests
+- +6 单测（桥接清单注入、工具历史改写、非流式 tool_calls、流式跨 chunk 解析、加载器端到端、
+  解析器半截标签/坏块兜底），共 84 项通过。
+
 ## 0.1.9
 
 ### Changed

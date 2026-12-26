@@ -217,16 +217,7 @@ export function familyOf(id) {
   return ""
 }
 
-// 类目短标签：给 GUI 显示用，替代往 name 后面拼「· text/lyrics」。
-export const CATEGORY_TAGS = { text: "文本", lyrics: "歌词" }
-
-/** "text/lyrics" → "文本/歌词"；未知类目原样保留。 */
-export function categoryTag(category) {
-  const parts = String(category ?? "").split("/").map((p) => p.trim()).filter(Boolean)
-  if (!parts.length) return ""
-  const tags = parts.map((p) => CATEGORY_TAGS[p] ?? p)
-  return [...new Set(tags)].join("/")
-}
+// 类目（文本/歌词）不进 tag 徽章：Zey 2026-12-27 要求去掉模型卡上的「文本/歌词」标记。
 
 /** 单条模型条目：config 路径与 provider.models 路径读的是不同的字段，两套一起写。 */
 export function modelEntry({ id, name, category = "", tag, family, context, output, description = "", availability, costMultiplier, apiId }) {
@@ -235,8 +226,8 @@ export function modelEntry({ id, name, category = "", tag, family, context, outp
   const ctx = realCtx >= CONTEXT_LIMIT_DISPLAY ? CONTEXT_LIMIT_DISPLAY : realCtx
   const kTag = realCtx < CONTEXT_LIMIT_DISPLAY ? `${Math.round(realCtx / 1000)}K` : ""
   const out = Number(output) > 0 ? Number(output) : DEFAULT_MAX_TOKENS
-  // name 只放纯 label（调用方负责），类目走 tag，厂商走 family —— 三者互不叠加
-  const baseTag = typeof tag === "string" && tag ? tag : categoryTag(category)
+  // name 只放纯 label（调用方负责），厂商走 family —— 互不叠加；tag 只留给上下文的 K 值
+  const baseTag = typeof tag === "string" && tag ? tag : ""
   // 已有 tag 与 K tag 合并，最多 16 个字符（按码点安全截断）
   const tagText = [...[kTag, baseTag].filter(Boolean).join(" · ")].slice(0, 16).join("")
   const familyName = typeof family === "string" && family ? family : familyOf(id)
@@ -258,9 +249,9 @@ export function modelEntry({ id, name, category = "", tag, family, context, outp
     // reasoning_content（旧版按早期探测写成 false，是过时结论）。不声明推理档：
     // AG-UI 不接客户端 effort，variants 留空。
     reasoning: true,
-    // 上游不收客户端工具（2026-12-24 复测：传 get_weather 后模型回 NO_TOOL），
-    // 声明 false 免得宿主把工具塞进请求、再等一个永远不来的 tool_calls
-    tool_call: false,
+    // 上游不认客户端 tools（会静默丢弃），插件用提示词工具桥接（src/tool-bridge.mjs，
+    // 默认开）把 tools 写进提示词、把模型吐出的调用块解析回 tool_calls；对宿主声明支持工具
+    tool_call: true,
     attachment: false,
     modalities: { input: ["text"], output: ["text"] },
 
@@ -270,7 +261,7 @@ export function modelEntry({ id, name, category = "", tag, family, context, outp
       temperature: true,
       reasoning: true,
       attachment: false,
-      toolcall: false,
+      toolcall: true,
       // 五个模态键必须显式布尔：省掉 image ≠ 不支持，宿主会拿 models.dev 同名模型投票
       input: { text: true, image: false, audio: false, video: false, pdf: false },
       output: { text: true, image: false, audio: false, video: false, pdf: false },
@@ -279,8 +270,7 @@ export function modelEntry({ id, name, category = "", tag, family, context, outp
     variants: {},
 
     // ── 展示用（宿主忽略未知字段，不报错）──────────────────────────
-    // ⚠ 类目进 tag、厂商进 family，**都不拼进 name**：
-    //   旧版把 name 写成 "DeepSeek V4.1 Flash · text/lyrics"，GUI 里又长又难认。
+    // ⚠ 厂商进 family，不拼进 name；类目不再进 tag（Zey 要求去掉「文本/歌词」徽章）
     ...(category ? { category } : {}),
     ...(tagText ? { tag: tagText } : {}),
     // 契约 Model.family：GUI 按它分组；推不出厂商就不写这个字段

@@ -5,10 +5,13 @@ import {
   PROVIDER, API_BASE, AGUI_BASE, CLIENT_VERSION,
   P_MODELS, P_SESSION_CREATE, P_CHAT, P_RUN_STREAM,
   CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, CHAT_CATEGORIES, modelEntry, SSE_BODY_IDLE_MS,
-  familyOf, categoryTag, catalogPublicId, displayNameFor, upstreamIdOf,
+  familyOf, catalogPublicId, displayNameFor, upstreamIdOf,
 } from "./constants.mjs"
 import { mbHeaders, parseMb } from "./credential.mjs"
 import { CODES, errorFrame, codeOfRunError } from "./errors.mjs"
+import {
+  buildToolBridgePrompt, flattenBridgeMessage, extractToolCalls, createToolCallStreamParser,
+} from "./tool-bridge.mjs"
 
 
 // ─── 计费账本 ────────────────────────────────────────────────────────────────
@@ -103,7 +106,7 @@ export async function loadModels(token, accountId = "", fetchImpl = fetch, signa
       // 显示名必须含公开 id 字母数字串（前端才不追加 raw id 小字）；已知模型用固定名
       name: displayNameFor(publicId, m.label),
       category,
-      tag: categoryTag(category),   // "文本" / "歌词" / "文本/歌词"
+      // 不再写 tag：类目「文本/歌词」徽章已按 Zey 要求去掉（tag 只留给上下文的 K 值）
       // 上游不下发厂商，按 id 推；推不出就不传，modelEntry 也不会编
       family: familyOf(publicId) || undefined,
       context: CONTEXT_WINDOW,
@@ -182,14 +185,22 @@ function flattenContent(content) {
 
 export function openaiToAgui(body, threadId, modelId) {
   const messages = Array.isArray(body?.messages) ? body.messages : []
+  // 工具桥接（默认开）：宿主带了 tools 就把清单写成 <client_tools> 提示词塞进第一条用户消息。
+  // 上游不认客户端 tools（会静默丢弃，实测 2026-12-24），发给上游的 tools 固定为空数组。
+  const toolPrompt = buildToolBridgePrompt(body?.tools)
   const aguiMessages = messages
     .filter((m) => m && m.role !== "system")   // system 指令并入 state，AG-UI messages 只留 user/assistant/tool
     .map((m) => {
+      if (toolPrompt) {
+        const bridged = flattenBridgeMessage(m)
+        if (bridged) {
+          return { id: String(m.id ?? msgId()), role: bridged.role, content: bridged.content || "[空消息]" }
+        }
+      }
       const text = flattenContent(m.content)
 
       // ⚠ 实测：AG-UI 收 `role: "tool"` 的消息但**不把内容给模型**（模型反问
-      //   「哪个数值」）。agent 带工具历史的对话切到本供应商会静默丢信息。
-      //   所以把 tool 结果与工具调用都压进正文，改用 user 角色。
+      //   「哪个数值」）。没有工具桥接时把 tool 结果与工具调用压进正文，改用 user 角色。
       if (m.role === "tool") {
         const who = m.name ? `${m.name} ` : ""
         return {
@@ -211,6 +222,12 @@ export function openaiToAgui(body, threadId, modelId) {
         content: (text + callNote) || "[空消息]",
       }
     })
+  // 清单放第一条用户消息开头（MusicBuddy 只认用户消息；system 在 state 里不一定被读）
+  if (toolPrompt) {
+    const firstUser = aguiMessages.find((m) => m.role === "user")
+    if (firstUser) firstUser.content = `${toolPrompt}\n\n${firstUser.content}`
+    else aguiMessages.unshift({ id: msgId(), role: "user", content: toolPrompt })
+  }
   const systemText = messages.filter((m) => m?.role === "system").map((m) =>
     typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "")
   ).join("\n")
@@ -222,23 +239,13 @@ export function openaiToAgui(body, threadId, modelId) {
   }
   if (systemText) state.system_prompt = systemText
 
-  // OpenAI tools → AG-UI tools。上游实测忽略客户端工具（只跑它自己的 skill_load / websearch），
-  // 但协议层收这三个字段，留着不影响调用，等上游开放就直接受益。
-  const tools = (Array.isArray(body?.tools) ? body.tools : [])
-    .map((t) => {
-      const f = t?.type === "function" && t.function ? t.function : (t?.name ? t : null)
-      if (!f?.name) return null
-      const out = { name: String(f.name), description: String(f.description ?? ""), parameters: f.parameters ?? { type: "object", properties: {} } }
-      return out
-    })
-    .filter(Boolean)
-
   return {
     threadId,
     runId: uuid(),
     messages: aguiMessages,
     state,   // 实测 2026-12-08：必须是对象，stringify 后 chat 返回 400「state 必须是对象」
-    tools,
+    // 客户端 tools 走提示词桥接，不再原样发上游（上游只认平台自己的工具目录）
+    tools: [],
     context: [],
     forwardedProps: { clientRuntime: "magpie", clientCapabilities: [] },
   }
@@ -406,7 +413,7 @@ export async function prefetchAguiStart(upstream, opts) {
  * 把 AG-UI 上游 Response 翻译成 OpenAI SSE Response（流式）
  * 必须在 loader.fetch 里调用（magpie 期望 OpenAI 协议）
  */
-export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`, wantUsage = true, sessionID = "" }) {
+export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`, wantUsage = true, sessionID = "", toolBridge = false }) {
   const enc = new TextEncoder()
   const stream = new ReadableStream({
     async start(controller) {
@@ -416,6 +423,13 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
       let text = ""
       // 真实扣分来自 run_billing_summary（settled 优先）
       let billing = null
+      // 工具桥接：把模型正文里的 <client_tool_call> 块实时翻成 OpenAI tool_calls 增量
+      const toolParser = toolBridge
+        ? createToolCallStreamParser({
+            onText: (d) => controller.enqueue(enc.encode(sseFrame(chunk(id, model, { content: d })))),
+            onToolCall: (call) => controller.enqueue(enc.encode(sseFrame(chunk(id, model, { tool_calls: [call] })))),
+          })
+        : null
       // 上游只给 usedInputTokens，输出侧一个数都没有。报 0 等于告诉 agent
       // 这一轮没消耗上下文，长会话的记账会越滚越偏 —— 给一个有下界的估计值。
       const usageOf = () => {
@@ -436,7 +450,8 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
           if (t === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
             sawContent = true
             text += ev.delta
-            controller.enqueue(enc.encode(sseFrame(chunk(id, model, { content: ev.delta }))))
+            if (toolParser) toolParser.push(ev.delta)
+            else controller.enqueue(enc.encode(sseFrame(chunk(id, model, { content: ev.delta }))))
           } else if (t === "REASONING_MESSAGE_CONTENT" && typeof ev.delta === "string") {
             text += ev.delta
             controller.enqueue(enc.encode(sseFrame(chunk(id, model, { reasoning_content: ev.delta }))))
@@ -461,13 +476,16 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
               recordBilling(sessionID, cp.points, model)
             }
           } else if (t === "RUN_FINISHED") {
-            controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop", usageOf()))))
+            if (toolParser) toolParser.flush()
+            const finish = toolParser?.hasToolCalls ? "tool_calls" : "stop"
+            controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, finish, usageOf()))))
             finished = true
             break
           }
           // TOOL_CALL / ACTIVITY / STATE_* 等：上游工具在服务端执行，magpie 侧无对应结构，忽略
         }
         if (!finished) {
+          if (toolParser) toolParser.flush()
           // 上游没发 RUN_FINISHED 就断了：这是**被截断**，不是正常结束。
           // 翻译成 stop 会让 agent 以为回答完整，用户看到半截话却没有任何错误提示。
           controller.enqueue(enc.encode(sseFrame({
@@ -504,7 +522,7 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
 }
 
 /** 非流式：聚合 AG-UI SSE → chat.completion JSON */
-export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid()}`, sessionID = "" }) {
+export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid()}`, sessionID = "", toolBridge = false }) {
   let content = ""
   let reasoning = ""
   let error = null
@@ -579,12 +597,20 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
       },
     })
   }
-  const message = { role: "assistant", content }
+  let outText = content
+  let toolCalls = []
+  if (toolBridge) {
+    const ex = extractToolCalls(content)
+    outText = ex.text
+    toolCalls = ex.toolCalls
+  }
+  const message = { role: "assistant", content: toolCalls.length ? (outText || null) : outText }
+  if (toolCalls.length) message.tool_calls = toolCalls
   if (reasoning) message.reasoning_content = reasoning
-  const completion = (content || reasoning) ? Math.max(1, Math.ceil((content + reasoning).length / 1.5)) : 0
+  const completion = (outText || reasoning) ? Math.max(1, Math.ceil((outText + reasoning).length / 1.5)) : 0
   return new Response(JSON.stringify({
     id, object: "chat.completion", created: Math.floor(Date.now() / 1000), model,
-    choices: [{ index: 0, message, finish_reason: "stop" }],
+    choices: [{ index: 0, message, finish_reason: toolCalls.length ? "tool_calls" : "stop" }],
     usage: {
       prompt_tokens: usedInput,
       completion_tokens: completion,

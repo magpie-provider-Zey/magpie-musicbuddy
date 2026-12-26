@@ -9,6 +9,7 @@ import { findBrowser, cdpToken } from "./src/browser-login.mjs"
 import * as dailyUsage from "./src/daily-usage.mjs"
 import * as errors from "./src/errors.mjs"
 import * as C from "./src/constants.mjs"
+import { buildToolBridgePrompt, extractToolCalls, createToolCallStreamParser } from "./src/tool-bridge.mjs"
 import { readFileSync } from "node:fs"
 
 // ─── 端点常量：凡是与 API_BASE(=.../openapi/musicbuddy) 拼接的 P_* 必须是相对路径，
@@ -226,12 +227,14 @@ test("契约: provider.models 返回值原样当 Model 用，必须有 api + cap
       assert.equal(typeof caps.input?.[k], "boolean", `${id} capabilities.input.${k} 不是布尔`)
       assert.equal(typeof caps.output?.[k], "boolean", `${id} capabilities.output.${k} 不是布尔`)
     }
-    // 上游不收客户端工具：声明 false，免得宿主塞 tools 再等一个永远不来的 tool_calls
-    assert.equal(caps.toolcall, false)
-    assert.equal(m.tool_call, false)
+    // 上游不认客户端 tools，插件用提示词工具桥接（默认开）把 tools 桥接出去，声明支持工具
+    assert.equal(caps.toolcall, true)
+    assert.equal(m.tool_call, true)
     // 上游流式发 REASONING_MESSAGE_CONTENT、非流式带 reasoning_content（2026-12-24 复测）
     assert.equal(caps.reasoning, true)
     assert.equal(m.reasoning, true)
+    // 类目「文本/歌词」徽章已去掉：>=1M 的模型不带 tag
+    assert.equal(m.tag, undefined, `${id} 不该带类目标签: ${m.tag}`)
   }
 })
 
@@ -583,6 +586,9 @@ test("契约: 音乐类模型（category=music）不进 chat 列表", async () =
   assert.equal(models["deepseek-v4.1-flash-1214"].name, "DeepSeek V4.1 Flash 1214")
   assert.ok(models["versea"])
   assert.equal(models["versea"].name, "词海 versea")
+  // 类目徽章去掉：tag 不再写「文本/歌词」
+  assert.equal(models["versea"].tag, undefined)
+  assert.equal(models["deepseek-v4.1-flash-1214"].tag, undefined)
   assert.equal(models["deepseek-v4.1-flash-1214"].rate, 0.1)
 })
 
@@ -1386,4 +1392,141 @@ test("命名标准: 请求用公开 id / 旧别名 / raw id 都映射到上游 r
     globalThis.fetch = origFetch
     threadCache.clear()
   }
+})
+
+// ─── 工具桥接（2026-12-27，默认开）─────────────────────────────────────────
+test("工具桥接: tools 写进第一条用户消息清单，上游 tools 清空", () => {
+  const body = {
+    model: "deepseek-v4.1-flash-1214",
+    messages: [
+      { role: "system", content: "你是助手" },
+      { role: "user", content: "北京天气怎么样" },
+    ],
+    tools: [{ type: "function", function: { name: "get_weather", description: "查天气", parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] } } }],
+  }
+  const a = openaiToAgui(body, "t-1", "deepseek-v4.1-flash-1214")
+  const user = a.messages.find((m) => m.role === "user")
+  assert.ok(user.content.startsWith("<client_tools>"))
+  assert.match(user.content, /get_weather/)
+  assert.ok(user.content.includes("北京天气怎么样"))
+  assert.deepEqual(a.tools, [])
+  assert.equal(a.state.system_prompt, "你是助手")
+})
+
+test("工具桥接: 工具历史改写成 client_tool_call / client_tool_result 文本", () => {
+  const body = {
+    model: "glm-5.3",
+    tools: [{ type: "function", function: { name: "get_weather", parameters: { type: "object", properties: {} } } }],
+    messages: [
+      { role: "user", content: "查北京天气" },
+      { role: "assistant", content: "", tool_calls: [{ id: "call_1", type: "function", function: { name: "get_weather", arguments: '{"city":"北京"}' } }] },
+      { role: "tool", tool_call_id: "call_1", name: "get_weather", content: '{"temp":21}' },
+    ],
+  }
+  const a = openaiToAgui(body, "t-2", "glm-5.3")
+  const assistant = a.messages.find((m) => m.role === "assistant")
+  assert.ok(assistant.content.includes("<client_tool_call>"))
+  assert.ok(assistant.content.includes("get_weather"))
+  assert.ok(assistant.content.includes("北京"))
+  const toolRow = a.messages[a.messages.length - 1]
+  assert.equal(toolRow.role, "user")
+  assert.ok(toolRow.content.startsWith('<client_tool_result id="call_1" name="get_weather">'))
+  assert.ok(toolRow.content.includes('{"temp":21}'))
+})
+
+test("工具桥接: 非流式把 <client_tool_call> 翻成 tool_calls + finish_reason", async () => {
+  const call = JSON.stringify({ name: "get_weather", arguments: { city: "北京" } })
+  const sse = [
+    'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"我来查一下"}',
+    `data: ${JSON.stringify({ type: "TEXT_MESSAGE_CONTENT", delta: "\n<client_tool_call>" + call + "</client_tool_call>" })}`,
+    'data: {"type":"RUN_FINISHED"}',
+  ].join("\n\n") + "\n\n"
+  const res = await translateAguiJson(new Response(sse), { model: "glm-5.3", toolBridge: true })
+  const doc = await res.json()
+  const ch = doc.choices[0]
+  assert.equal(ch.finish_reason, "tool_calls")
+  assert.equal(ch.message.tool_calls.length, 1)
+  assert.equal(ch.message.tool_calls[0].type, "function")
+  assert.equal(ch.message.tool_calls[0].function.name, "get_weather")
+  assert.deepEqual(JSON.parse(ch.message.tool_calls[0].function.arguments), { city: "北京" })
+  assert.ok(!ch.message.content.includes("<client_tool_call>"))
+  assert.match(ch.message.content, /我来查一下/)
+})
+
+test("工具桥接: 流式跨 chunk 的调用块能拼齐并转成 tool_calls 增量", async () => {
+  const block = '<client_tool_call>{"name":"get_weather","arguments":{"city":"北京"}}</client_tool_call>'
+  const cut = block.indexOf("call>") + 2
+  const sse = [
+    `data: ${JSON.stringify({ type: "TEXT_MESSAGE_CONTENT", delta: "好的" + block.slice(0, cut) })}`,
+    `data: ${JSON.stringify({ type: "TEXT_MESSAGE_CONTENT", delta: block.slice(cut) })}`,
+    'data: {"type":"RUN_FINISHED"}',
+  ].join("\n\n") + "\n\n"
+  const out = await translateAguiStream(new Response(sse), { model: "glm-5.3", toolBridge: true }).text()
+  const frames = out.split(/\n\n+/).map((s) => s.trim()).filter((s) => s && s !== "data: [DONE]")
+    .map((s) => JSON.parse(s.replace(/^data:\s*/, "")))
+  const texts = frames.map((f) => f.choices?.[0]?.delta?.content).filter(Boolean).join("")
+  assert.ok(texts.includes("好的"))
+  assert.ok(!texts.includes("<client_tool_call>"))
+  const tc = frames.flatMap((f) => f.choices?.[0]?.delta?.tool_calls ?? [])
+  assert.equal(tc.length, 1)
+  assert.equal(tc[0].function.name, "get_weather")
+  assert.deepEqual(JSON.parse(tc[0].function.arguments), { city: "北京" })
+  assert.equal(frames.at(-1).choices[0].finish_reason, "tool_calls")
+})
+
+test("工具桥接: 加载器端到端（带 tools 发请求，回包带 tool_calls）", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  const { threadCache } = _internal
+  threadCache.clear()
+  const sent = []
+  const sseLine = JSON.stringify({ type: "TEXT_MESSAGE_CONTENT", delta: '<client_tool_call>{"name":"get_weather","arguments":{"city":"北京"}}</client_tool_call>' })
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) {
+      return new Response(JSON.stringify({ ok: true, session: { id: "sid-tool" } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    sent.push(JSON.parse(init.body))
+    return new Response(`data: ${sseLine}\n\ndata: {"type":"RUN_FINISHED"}\n\n`,
+      { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const ld = await p.auth.loader(async () => ({ access: "token:t", metadata: { token: "t", accountId: "9401" } }))
+    const r = await ld.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "deepseek-v4.1-flash-1214",
+        messages: [{ role: "user", content: "查北京天气" }],
+        tools: [{ type: "function", function: { name: "get_weather", parameters: { type: "object", properties: { city: { type: "string" } } } } }],
+      }),
+    })
+    assert.equal(r.status, 200)
+    assert.deepEqual(sent[0].tools, [])
+    assert.ok(sent[0].messages[0].content.includes("<client_tools>"))
+    assert.ok(sent[0].messages[0].content.includes("get_weather"))
+    const doc = await r.json()
+    assert.equal(doc.choices[0].finish_reason, "tool_calls")
+    assert.equal(doc.choices[0].message.tool_calls[0].function.name, "get_weather")
+  } finally {
+    globalThis.fetch = origFetch
+    threadCache.clear()
+  }
+})
+
+test("工具桥接: 解析器扣住半截标签，坏块原样吐回", () => {
+  const texts = []
+  const calls = []
+  const parser = createToolCallStreamParser({ onText: (d) => texts.push(d), onToolCall: (c) => calls.push(c) })
+  parser.push("前文 <client_tool_")
+  assert.equal(texts.join(""), "前文 ")
+  parser.push('call>{"name":"a","arguments":{}}</client_tool_call>后文')
+  parser.flush()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].function.name, "a")
+  assert.equal(texts.join(""), "前文 后文")
+  const ex = extractToolCalls('x <client_tool_call>not-json</client_tool_call> y')
+  assert.equal(ex.toolCalls.length, 0)
+  assert.ok(ex.text.includes("not-json"))
+  assert.equal(buildToolBridgePrompt([]), "")
 })

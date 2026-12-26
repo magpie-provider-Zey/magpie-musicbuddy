@@ -6,7 +6,7 @@
 
 ### 把 MusicBuddy 的 AG-UI 对话翻译成 OpenAI 接口：浏览器/令牌登录、账号模型目录、积分余额与每日登录核对，自动签到静默代领。
 
-[![version](https://img.shields.io/badge/version-0.1.9-111111)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.2.0-111111)](CHANGELOG.md)
 [![channel](https://img.shields.io/badge/channel-AG--UI-2f81f7)](#通道)
 [![models](https://img.shields.io/badge/models-1M%20context-6ea8fe)](#模型目录)
 [![license](https://img.shields.io/badge/license-MIT-111111)](LICENSE)
@@ -25,7 +25,7 @@
 ## 通道
 
 - 入口基址 `https://www.musicbuddy.cn/openapi/musicbuddy`，AG-UI 接口在 `/api/agui` 下：模型目录 `GET /api/agui/models`、建会话 `POST /api/agui/sessions/create`、对话 `POST /api/agui/chat`、积分余额 `GET /api/points/current`、积分流水 `GET /api/points/consumptions`、用户信息 `GET /user/info`、会话引导 `POST /api/session/bootstrap`。
-- 聊天只走 `chat/completions`。`tools` 字段被上游接受但不注入模型提示，模型只调它自己服务端的工具；插件不把服务端工具事件翻成 `tool_calls`。
+- 聊天只走 `chat/completions`。上游只认平台自己的工具目录，客户端 `tools` 会被静默丢弃（实测传 `get_weather` 回 `NO_TOOL`）；插件默认开启**提示词工具桥接**：把 `tools` 清单写成 `<client_tools>` 块放进第一条用户消息，模型按约定回复 `<client_tool_call>{"name","arguments"}</client_tool_call>`，流式与非流式都解析回标准 OpenAI `tool_calls`（`finish_reason: "tool_calls"`）；`role: "tool"` 结果与 assistant `tool_calls` 历史改写成 `<client_tool_result>` / `<client_tool_call>` 文本喂回模型。发往上游的 `tools` 固定为空数组。
 - 请求头带 MusicBuddy 网页端同款参数：`tme-header-token`、`X-MusicBuddy-Client-Version`、`tme-header-herf`、`tme-source-platform`、`Origin`、`Referer` 与随机 trace。
 - 会话：平台靠 `threadId` 维持上下文，每次只取最后一条消息。`threadId` 按 `accountId + sessionID` 缓存（宿主没给 `sessionID` 时用首条用户消息哈希），TTL 30 分钟、上限 500 条；同一会话并发请求只建一个上游会话。
 - 响应回显：流式与非流式都把 `model` 归一为请求的公开模型 id（传旧别名或上游 raw id 也归一到规范公开 id）；SSE 逐行跨 chunk 保留 LF/CRLF 与空行，结尾补 `data: [DONE]`。
@@ -47,7 +47,7 @@
 
 - 公开 id 与上游 raw id 分离：公开 id 是干净 slug（无 `tokenhub-` 前缀、无 `-conversation` 后缀），上游 raw id 放在 `api.id`，发请求前映射回 raw id；显示名含公开 id 的字母数字串，前端不再把 raw id 当小字追加。旧 id（`ds-v4.1-flash-official`、`tokenhub-kimi-k3.1-pro`、`tokenhub-glm-5.3-flash-conversation`）留作请求别名，照常可用并归一到规范公开 id。
 - 模型 id 与分类以服务端下发为准；目录里出现没见过的上游模型时，公开 id 按规则去掉 `tokenhub-` 前缀与 `-conversation` 后缀，显示名自动补上公开 id 字母数字串。过滤器只排除 `category: "music"` 的作歌模型。
-- 模型会输出思考过程：流式走 `reasoning_content` 增量，非流式 `message.reasoning_content`；能力位声明 `reasoning: true`（`variants` 留空，上游不接客户端思考档）。客户端工具调用仍不生效，`tool_call: false`。
+- 模型会输出思考过程：流式走 `reasoning_content` 增量，非流式 `message.reasoning_content`；能力位声明 `reasoning: true`（`variants` 留空，上游不接客户端思考档）。工具调用走提示词桥接（默认开），能力位声明 `toolcall: true` / `tool_call: true`。模型卡不带类目标签（「文本/歌词」徽章已去掉）。
 - 上游报错（非 2xx / 业务错误 / 流内 `RUN_ERROR`）带 `x-magpie-error-model` 头与 `error.model` 字段（发往上游的 raw 模型 id），非 2xx 消息里也带 `model_id=`。
 - `limit.context` / `limit.output` 同时写两套形状，config 路径与 `provider.models` 路径都能读到窗口和倍率；`>= 1,000,000` 的窗口按标准写 1,000,000，`< 1M` 保留真实值并带 `K` tag。
 - 每次调用的输入 token 基线约 26,100（平台在服务端注入自己的系统提示，与消息长度无关）；宿主看到的 `prompt_tokens` 偏大属于正常。
@@ -118,7 +118,7 @@ assets/icon.png        插件图标（512×512 PNG，与 package.json 内嵌图�
 
 ## 已知限制
 
-- 只实现了 `chat/completions` 的纯文本对话：`attachments` 被上游忽略，`message.content` 必须是非空字符串；不支持图片、文件、客户端工具调用与音乐生成。
+- 只实现了 `chat/completions` 的纯文本对话：`attachments` 被上游忽略，`message.content` 必须是非空字符串；不支持图片、文件与音乐生成。工具调用靠提示词桥接（模型照 `<client_tool_call>` 约定输出文本再解析，不是上游原生函数调用），模型不听指令时不会产出 `tool_calls`。
 - 上游不校验 `X-MusicBuddy-Client-Version`，常量仍与前端保持一致。
 - `points/current` 字段靠多字段回退（`availablePoints` / `balance` / `totalPoints`）；没有总量字段时只显示剩余积分。
 - 手机号 + 验证码登录要过腾讯滑块，只能走浏览器登录；没有 refresh 端点，失效只能重登。
