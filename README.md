@@ -11,7 +11,7 @@
 [![models](https://img.shields.io/badge/models-1M%20context-6ea8fe)](#模型目录)
 [![license](https://img.shields.io/badge/license-MIT-111111)](LICENSE)
 
-<sub>非官方 · 独立分支 · 基于 <code>nircikt/magpie-musicbuddy</code> · 维护 <a href="https://github.com/Zey0829">Zey0829</a></sub>
+<sub>非官方 · 独立分支 · 维护 <a href="https://github.com/Zey0829">Zey0829</a></sub>
 
 </div>
 
