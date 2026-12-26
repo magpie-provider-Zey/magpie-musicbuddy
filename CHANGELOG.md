@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.1.9
+
+### Changed
+- **模型表按命名标准重排（公开 id / 显示名 / 上游 raw id 分离）**。公开 id 去掉平台转售前缀
+  `tokenhub-` 与会话后缀 `-conversation`、带版本；上游 raw id 只放在 `api.id`，发请求前映射
+  回 raw id；旧 id 留作请求别名。显示名统一为「模型名 + 版本/变体」并包含公开 id 的字母数字
+  串，前端不再把 raw id 当小字追加在名字后面。
+  - `ds-v4.1-flash-official` → `deepseek-v4.1-flash-1214`（DeepSeek V4.1 Flash 1214）
+  - `tokenhub-kimi-k3.1-pro` → `kimi-k3.1-pro`（Kimi K3.1 Pro）
+  - `tokenhub-glm-5.3-flash-conversation` → `glm-5.3-flash`（GLM-5.3 Flash）
+  - `kimi-k2.8-preview` / `glm-5.3` / `versea` / `wenqu` 公开 id 不变，显示名补上 id 字母数字串
+    （`Kimi K2.8 Preview` / `GLM-5.3` / `词海 versea` / `文曲 wenqu`）
+  - 请求里传新公开 id、旧别名或上游 raw id 都认：发往上游的 `state.model_id` 一律映射回 raw id；
+    2xx JSON 与 SSE 每帧 `model` 归一到规范公开 id；错误出口带发往上游的 raw id。
+  - 目录里出现没见过的上游模型时公开 id 按规则去 `tokenhub-` 前缀与 `-conversation` 后缀，显示名
+    自动补上公开 id 字母数字串。
+- **上下文窗口按标准归一**。实测窗口 1,048,576，`limit.context` 写 1,000,000（前端显示 `1M`，
+  不出 `1.0M`）；< 1M 的模型保留真实值并带 `K` tag（与已有 tag 合并、最多 16 字）。
+
+### Tests
+- +3 单测：公开 id / api.id / 旧别名分离与显示名规则、请求映射与回显、上下文归一；`scripts/check.mjs`
+  新增「模型命名标准」检查。共 78 项通过。
+
 ## 0.1.8
 
 ### Fixed

@@ -7,7 +7,7 @@
 import { execFileSync } from "node:child_process"
 import { readFileSync, readdirSync, statSync } from "node:fs"
 import { join, dirname, extname } from "node:path"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..")
 const withSmoke = process.argv.includes("--smoke")
@@ -68,7 +68,37 @@ run("单测", process.execPath, ["--test", "test.mjs"])
   extra.length ? bad("错误码都在词表内", extra.join(", ")) : ok("错误码都在词表内", `${used.length} 个`)
 }
 
-// ── 5. 契约快照存在 ────────────────────────────────────────────────────────
+// ── 5. 模型命名标准：显示名含公开 id 字母数字串、无厂商前缀、公开 id / api.id / 旧别名分离 ──
+{
+  try {
+    const C = await import(pathToFileURL(join(root, "src", "constants.mjs")).href)
+    const key = (s) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]/g, "")
+    const problems = []
+    for (const [id, name] of Object.entries(C.MODEL_NAMES)) {
+      if (!key(name).includes(key(id))) problems.push(`${id} 显示名不含公开 id 字母数字串: ${name}`)
+      if (/tokenhub-|-conversation/i.test(name)) problems.push(`${id} 显示名带厂商/渠道前缀: ${name}`)
+      if (/tokenhub-|-conversation/i.test(id)) problems.push(`${id} 公开 id 带渠道前后缀`)
+    }
+    for (const [pub, raw] of Object.entries(C.UPSTREAM_ID_BY_PUBLIC_ID)) {
+      if (!C.MODEL_NAMES[pub]) problems.push(`${pub} 缺显示名`)
+      if (C.upstreamIdOf(pub) !== raw) problems.push(`${pub} 未映射到 raw id ${raw}`)
+      if (C.publicIdOf(raw) !== pub) problems.push(`${raw} 未解析回公开 id ${pub}`)
+    }
+    for (const [alias, pub] of Object.entries(C.PUBLIC_ID_BY_ALIAS)) {
+      if (alias === pub) problems.push(`别名 ${alias} 与公开 id 相同`)
+    }
+    for (const [id, m] of Object.entries(C.staticModels())) {
+      if (!m.api?.id) problems.push(`${id} 缺 api.id`)
+      if (m.api?.id !== C.UPSTREAM_ID_BY_PUBLIC_ID[id]) problems.push(`${id} api.id 不是上游 raw id`)
+      if (m.limit?.context !== C.CONTEXT_LIMIT_DISPLAY) problems.push(`${id} limit.context 未按 1,000,000 归一: ${m.limit?.context}`)
+    }
+    problems.length ? bad("模型命名标准", problems.join("; ")) : ok("模型命名标准", `${Object.keys(C.MODEL_NAMES).length} 个模型`)
+  } catch (e) {
+    bad("模型命名标准", String(e?.message ?? e))
+  }
+}
+
+// ── 6. 契约快照存在 ────────────────────────────────────────────────────────
 {
   const snap = join(root, ".code", "contract", "snapshot.txt")
   try {
@@ -79,7 +109,7 @@ run("单测", process.execPath, ["--test", "test.mjs"])
   }
 }
 
-// ── 6. 真机冒烟（可选）─────────────────────────────────────────────────────
+// ── 7. 真机冒烟（可选）─────────────────────────────────────────────────────
 if (withSmoke) run("真机冒烟", process.execPath, [join(root, ".code", "smoke.mjs")])
 
 console.log(fails.length ? `\n失败 ${fails.length} 项` : "\n全部通过")

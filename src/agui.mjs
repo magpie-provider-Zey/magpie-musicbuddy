@@ -5,7 +5,7 @@ import {
   PROVIDER, API_BASE, AGUI_BASE, CLIENT_VERSION,
   P_MODELS, P_SESSION_CREATE, P_CHAT, P_RUN_STREAM,
   CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, CHAT_CATEGORIES, modelEntry, SSE_BODY_IDLE_MS,
-  familyOf, categoryTag,
+  familyOf, categoryTag, catalogPublicId, displayNameFor, upstreamIdOf,
 } from "./constants.mjs"
 import { mbHeaders, parseMb } from "./credential.mjs"
 import { CODES, errorFrame, codeOfRunError } from "./errors.mjs"
@@ -90,17 +90,22 @@ export async function loadModels(token, accountId = "", fetchImpl = fetch, signa
     if (cat && !seenCategory[m.id].includes(cat)) seenCategory[m.id].push(cat)
     const cats = seenCategory[m.id]
     const category = cats.join("/")
+    // 上游 raw id（如 tokenhub-kimi-k3.1-pro）→ 干净公开 id（kimi-k3.1-pro）；
+    // raw id 留在 api.id，发请求前由 upstreamIdOf 映射回去。
+    const publicId = catalogPublicId(m.id)
     // ⚠ metrics 实测是数组 [{label, value}]（如 "推理能力/中等"），不是带 contextWindow 的对象。
     //   读 metrics.contextWindow 永远是 undefined，上下文只能落到常量 CONTEXT_WINDOW。
     //   平台目录本身不下发窗口大小，1,048,576 来自 context_usage_updated 事件自报。
     // ⚠ costMultiplier 实测是数字，但仍防御性 Number()：字符串会让 rate 被宿主当非法值丢掉。
-    models[m.id] = modelEntry({
-      id: m.id,
-      name: m.label || m.id,   // 纯 label，不带任何后缀
+    models[publicId] = modelEntry({
+      id: publicId,
+      apiId: m.id,
+      // 显示名必须含公开 id 字母数字串（前端才不追加 raw id 小字）；已知模型用固定名
+      name: displayNameFor(publicId, m.label),
       category,
       tag: categoryTag(category),   // "文本" / "歌词" / "文本/歌词"
       // 上游不下发厂商，按 id 推；推不出就不传，modelEntry 也不会编
-      family: familyOf(m.id) || undefined,
+      family: familyOf(publicId) || undefined,
       context: CONTEXT_WINDOW,
       output: DEFAULT_MAX_TOKENS,
       description: m.description || m.description_detail || "",
@@ -211,7 +216,8 @@ export function openaiToAgui(body, threadId, modelId) {
   ).join("\n")
 
   const state = {
-    model_id: modelId || body?.model || DEFAULT_MODEL,
+    // 发往上游的永远是 raw id（公开 id 只是本插件对外的名字）
+    model_id: upstreamIdOf(modelId || body?.model || DEFAULT_MODEL),
     model_selection: {},   // category key 未确定，交给服务端按 model_id 决策（待登录态抓包补）
   }
   if (systemText) state.system_prompt = systemText

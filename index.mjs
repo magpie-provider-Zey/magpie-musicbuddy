@@ -13,7 +13,7 @@
 
 import {
   PROVIDER, PROVIDER_NAME, API_BASE, ICON, CLIENT_VERSION,
-  staticModels, DEFAULT_MODEL,
+  staticModels, DEFAULT_MODEL, publicIdOf, upstreamIdOf,
   P_POINTS_CURRENT, P_POINTS_CONSUMPTIONS, P_CHAT, LOGIN_URL, INVITE_URL,
   P_SESSION_BOOTSTRAP,
 } from "./src/constants.mjs"
@@ -203,7 +203,11 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     }
     if (!parsed || typeof parsed !== "object") return errorResponse("请求体为空", CODES.invalidRequest)
 
-    const model = String(parsed.model ?? DEFAULT_MODEL)
+    // 客户端传来的可能是公开 id、旧别名或上游 raw id：统一归到公开 id 做回显，
+    // 发往上游时再映射回 raw id（见 src/constants.mjs 的映射表）
+    const requestedModel = String(parsed.model ?? "").trim() || DEFAULT_MODEL
+    const model = publicIdOf(requestedModel)      // 公开 id：2xx 响应回显用
+    const upstreamModel = upstreamIdOf(model)     // 上游 raw id：state.model_id 与错误归因用
     const wantStream = parsed.stream === true
 
     // 会话兜底键：首条用户消息。客户端发全量历史时它跨轮不变，
@@ -224,16 +228,16 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     try {
       threadId = await threadFor(creds.token, creds.accountId, sessionID, fetch, signal, conversationKey)
     } catch (e) {
-      if (signal?.aborted) return errorResponse("请求已取消", CODES.invalidRequest, { status: 499, model })
+      if (signal?.aborted) return errorResponse("请求已取消", CODES.invalidRequest, { status: 499, model: upstreamModel })
       if (e?.signIn === "expired") {
-        return errorResponse(e.message, CODES.sessionExpired, { signIn: "expired", model })
+        return errorResponse(e.message, CODES.sessionExpired, { signIn: "expired", model: upstreamModel })
       }
       // ⚠ 不能退化去「不带 threadId 继续」：实测空 threadId 时上游回的是
       //   HTTP 200 + RUN_ERROR safety_revoke「当前内容生成异常，请调整后重新发起」——
       //   用户会以为是内容违规，改半天 prompt 也修不好。这里必须硬失败并说清原因。
       const msg = `创建 MusicBuddy 会话失败：${e?.message ?? e}`
       log(msg, "warn")
-      return errorResponse(msg, CODES.upstreamError, { model })
+      return errorResponse(msg, CODES.upstreamError, { model: upstreamModel })
     }
 
     const postChat = (body) => fetchWithRetry(`${API_BASE}${P_CHAT}`, {
@@ -248,14 +252,14 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
 
     let upstream
     try {
-      upstream = await postChat(openaiToAgui(parsed, threadId, model))
+      upstream = await postChat(openaiToAgui(parsed, threadId, upstreamModel))
     } catch (e) {
       // 用户主动停止 ≠ 上游超时。报成 504 会让 agent 去重试一次用户已经放弃的请求。
       if (signal?.aborted) {
-        return errorResponse("请求已取消", CODES.invalidRequest, { status: 499, model })
+        return errorResponse("请求已取消", CODES.invalidRequest, { status: 499, model: upstreamModel })
       }
       const f = fromNetworkError(e)
-      return errorResponse(f.message, f.code, { status: f.status, signIn: f.signIn, model })
+      return errorResponse(f.message, f.code, { status: f.status, signIn: f.signIn, model: upstreamModel })
     }
 
     if (!upstream.ok) {
@@ -266,13 +270,13 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
         return errorResponse(
           `上游要求 X-Account-Id，当前登录记录里没有可用的账号 ID：${detail.slice(0, 200)}。请用「浏览器登录」重新导入（它会同时抓 token 和 accountId）`,
           CODES.missingAccount,
-          { model },
+          { model: upstreamModel },
         )
       }
       if (upstream.status === 401 || upstream.status === 403) {
-        return errorResponse(`上游判定登录失效：${detail.slice(0, 200)}`, CODES.sessionExpired, { signIn: "expired", model })
+        return errorResponse(`上游判定登录失效：${detail.slice(0, 200)}`, CODES.sessionExpired, { signIn: "expired", model: upstreamModel })
       }
-      return errorResponse(`上游 HTTP ${upstream.status}（model_id=${model}）：${detail.slice(0, 300)}`, codeOfStatus(upstream.status), { model })
+      return errorResponse(`上游 HTTP ${upstream.status}（model_id=${upstreamModel}）：${detail.slice(0, 300)}`, codeOfStatus(upstream.status), { model: upstreamModel })
     }
 
     // 业务码 090001（HTTP 200 但未登录）
@@ -284,20 +288,20 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
       if (doc) {
         const bizCode = String(doc?.code ?? "")
         if (MISSING_ACCOUNT_RE.test(String(doc?.message ?? ""))) {
-          return errorResponse(`上游要求 X-Account-Id：${doc.message}。请用「浏览器登录」重新导入`, CODES.missingAccount, { model })
+          return errorResponse(`上游要求 X-Account-Id：${doc.message}。请用「浏览器登录」重新导入`, CODES.missingAccount, { model: upstreamModel })
         }
         if (EXPIRED_CODES.includes(bizCode)) {
-          return errorResponse(`登录已失效（code ${bizCode}）`, CODES.sessionExpired, { signIn: "expired", model })
+          return errorResponse(`登录已失效（code ${bizCode}）`, CODES.sessionExpired, { signIn: "expired", model: upstreamModel })
         }
         if (doc?.success === false || doc?.ok === false) {
           const why = String(doc?.message ?? doc?.msg ?? "上游业务错误")
-          return errorResponse(`上游业务错误（model_id=${model}）：${why}`, CODES.upstreamError, { model })
+          return errorResponse(`上游业务错误（model_id=${upstreamModel}）：${why}`, CODES.upstreamError, { model: upstreamModel })
         }
         // 上游直接回了 OpenAI 形状的 JSON（新版可能支持）—— 原样透传
         return new Response(text, { status: 200, headers: { "content-type": "application/json" } })
       }
       // 既不是 SSE 也不是 JSON：多半是网关错误页，别把它当模型回答
-      return errorResponse(`MusicBuddy 返回了非预期内容（content-type: ${ct || "无"}）：${text.slice(0, 200)}`, CODES.upstreamError, { model })
+      return errorResponse(`MusicBuddy 返回了非预期内容（content-type: ${ct || "无"}）：${text.slice(0, 200)}`, CODES.upstreamError, { model: upstreamModel })
     }
 
     // 平台偶发：流开头还没出任何正文就回 RUN_ERROR code=safety_revoke（和空 threadId
@@ -307,7 +311,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     if (pre.retry && !signal?.aborted) {
       let again = null
       try {
-        again = await postChat(openaiToAgui(parsed, threadId, model))
+        again = await postChat(openaiToAgui(parsed, threadId, upstreamModel))
         const act = again.headers?.get?.("content-type") ?? ""
         if (again.ok && act.includes("event-stream")) {
           try { await pre.upstream.body?.cancel?.() } catch {}

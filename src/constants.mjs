@@ -63,8 +63,83 @@ export const SESSION_TTL_MS = 30 * 24 * 60 * 60_000
 export const DEFAULT_MAX_TOKENS = 32768
 // 实测（context_usage_updated 事件）：平台上下文窗口 1,048,576 tokens
 export const CONTEXT_WINDOW = 1_048_576
-// 平台目录里 isDefault=true 的文本模型；也是未登录时的兜底默认
-export const DEFAULT_MODEL = "ds-v4.1-flash-official"
+// 模型卡上下文按标准归一：>= 1,000,000 写 1,000,000（前端显示 "1M"，不出 "1.0M"）；
+// < 1M 保留真实值并带 K tag（见 modelEntry）。
+export const CONTEXT_LIMIT_DISPLAY = 1_000_000
+// 平台目录里 isDefault=true 的文本模型；也是未登录时的兜底默认（公开 id）
+export const DEFAULT_MODEL = "deepseek-v4.1-flash-1214"
+
+// ── 公开 id ↔ 上游 raw id ──────────────────────────────────────────────────
+// 公开 id 按模型命名标准：去掉平台转售前缀（tokenhub-）与会话后缀（-conversation），
+// 带版本（站点模型选择器里 DeepSeek 这条写的是 "DeepSeek V4.1 Flash 1214"）；
+// 上游 raw id 留在 api.id，发请求前映射回 raw id；旧 id（= 上游 raw id）作为请求别名。
+// ⚠ 显示名必须包含公开 id 的字母数字串，否则 magpie 前端会把 raw id 当小字追加在名字后。
+export const MODEL_NAMES = Object.freeze({
+  "deepseek-v4.1-flash-1214": "DeepSeek V4.1 Flash 1214",
+  "kimi-k3.1-pro": "Kimi K3.1 Pro",
+  "kimi-k2.8-preview": "Kimi K2.8 Preview",
+  "glm-5.3": "GLM-5.3",
+  "glm-5.3-flash": "GLM-5.3 Flash",
+  "versea": "词海 versea",
+  "wenqu": "文曲 wenqu",
+})
+export const UPSTREAM_ID_BY_PUBLIC_ID = Object.freeze({
+  "deepseek-v4.1-flash-1214": "ds-v4.1-flash-official",
+  "kimi-k3.1-pro": "tokenhub-kimi-k3.1-pro",
+  "kimi-k2.8-preview": "kimi-k2.8-preview",
+  "glm-5.3": "glm-5.3",
+  "glm-5.3-flash": "tokenhub-glm-5.3-flash-conversation",
+  "versea": "versea",
+  "wenqu": "wenqu",
+})
+// 旧公开 id（= 上游 raw id 的裸 id）继续作请求别名
+export const PUBLIC_ID_BY_ALIAS = Object.freeze({
+  "ds-v4.1-flash-official": "deepseek-v4.1-flash-1214",
+  "tokenhub-kimi-k3.1-pro": "kimi-k3.1-pro",
+  "tokenhub-glm-5.3-flash-conversation": "glm-5.3-flash",
+})
+
+/** 字母数字指纹（忽略大小写与标点）：判断显示名是否含公开 id 用。 */
+export function idKey(value) {
+  return String(value ?? "").toLowerCase().replace(/[^a-z0-9]/g, "")
+}
+
+/** 请求里的模型名 → 规范公开 id（接受新公开 id、旧别名、上游 raw id；未知原样返回）。 */
+export function publicIdOf(model) {
+  const s = String(model ?? "").trim()
+  if (!s) return ""
+  if (MODEL_NAMES[s]) return s
+  if (PUBLIC_ID_BY_ALIAS[s]) return PUBLIC_ID_BY_ALIAS[s]
+  const low = s.toLowerCase()
+  for (const id of Object.keys(MODEL_NAMES)) if (id.toLowerCase() === low) return id
+  for (const [alias, id] of Object.entries(PUBLIC_ID_BY_ALIAS)) if (alias.toLowerCase() === low) return id
+  return s
+}
+
+/** 公开 id → 发往上游的 raw id（未知原样透传）。 */
+export function upstreamIdOf(model) {
+  const id = publicIdOf(model)
+  return UPSTREAM_ID_BY_PUBLIC_ID[id] ?? id
+}
+
+/** 上游目录里的 raw id → 公开 id（已知走映射表；新模型按规则去前缀/后缀）。 */
+export function catalogPublicId(rawId) {
+  const raw = String(rawId ?? "").trim()
+  if (!raw) return ""
+  if (PUBLIC_ID_BY_ALIAS[raw]) return PUBLIC_ID_BY_ALIAS[raw]
+  for (const [pub, up] of Object.entries(UPSTREAM_ID_BY_PUBLIC_ID)) if (up === raw) return pub
+  let id = raw.toLowerCase().startsWith("tokenhub-") ? raw.slice("tokenhub-".length) : raw
+  if (id.endsWith("-conversation")) id = id.slice(0, -"-conversation".length)
+  return id
+}
+
+/** 公开 id + 上游 label → 合规显示名（含公开 id 字母数字串；已知模型用固定名）。 */
+export function displayNameFor(publicId, upstreamLabel = "") {
+  const id = String(publicId ?? "")
+  if (MODEL_NAMES[id]) return MODEL_NAMES[id]
+  const label = String(upstreamLabel ?? "").trim() || id
+  return idKey(label).includes(idKey(id)) ? label : `${label} ${id}`.trim()
+}
 
 // 登录失效业务码：单一来源，别在三个文件里各硬编码一份
 export const EXPIRED_CODES = ["090001", "100007", "040003"]
@@ -90,9 +165,9 @@ export const SDK = "@ai-sdk/openai-compatible"
 //   它们走的是作歌端点，放进 chat 列表只会让用户选中后报错 —— loadModels 会过滤掉。
 // ⚠ name 只写纯 label；family（厂商）与 tag（类目短标签）由 modelEntry 补。
 export const STATIC_MODEL_SPECS = [
-  { id: DEFAULT_MODEL, name: "DeepSeek V4.1 Flash", category: "text", costMultiplier: 0.1 },
+  { id: "deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214", category: "text", costMultiplier: 0.1 },
   { id: "glm-5.3", name: "GLM-5.3", category: "text", costMultiplier: 0.6 },
-  { id: "versea", name: "词海", category: "lyrics", costMultiplier: 0.1 },
+  { id: "versea", name: "词海 versea", category: "lyrics", costMultiplier: 0.1 },
 ]
 
 // 能聊天的类目；其余（music）是作歌端点，不进 chat 列表
@@ -108,9 +183,12 @@ export const CHAT_CATEGORIES = ["text", "lyrics"]
 //   versea（词海）/ wenqu（文曲）                    → 腾讯音乐
 // ⚠ 先查精确表，再按前缀推；都不中就**不给 family**（不编），宿主按「未分组」显示。
 const FAMILY_BY_ID = {
+  "deepseek-v4.1-flash-1214": "DeepSeek",
   "ds-v4.1-flash-official": "DeepSeek",
   "glm-5.3": "智谱",
+  "glm-5.3-flash": "智谱",
   "tokenhub-glm-5.3-flash-conversation": "智谱",
+  "kimi-k3.1-pro": "月之暗面",
   "tokenhub-kimi-k3.1-pro": "月之暗面",
   "kimi-k2.8-preview": "月之暗面",
   versea: "腾讯音乐",
@@ -151,12 +229,19 @@ export function categoryTag(category) {
 }
 
 /** 单条模型条目：config 路径与 provider.models 路径读的是不同的字段，两套一起写。 */
-export function modelEntry({ id, name, category = "", tag, family, context, output, description = "", availability, costMultiplier }) {
-  const ctx = Number(context) > 0 ? Number(context) : CONTEXT_WINDOW
+export function modelEntry({ id, name, category = "", tag, family, context, output, description = "", availability, costMultiplier, apiId }) {
+  const realCtx = Number(context) > 0 ? Number(context) : CONTEXT_WINDOW
+  // 标准：>= 1,000,000 写 1,000,000（前端显示 1M，不出 1.0M）；< 1M 保留真实值并带 K tag
+  const ctx = realCtx >= CONTEXT_LIMIT_DISPLAY ? CONTEXT_LIMIT_DISPLAY : realCtx
+  const kTag = realCtx < CONTEXT_LIMIT_DISPLAY ? `${Math.round(realCtx / 1000)}K` : ""
   const out = Number(output) > 0 ? Number(output) : DEFAULT_MAX_TOKENS
   // name 只放纯 label（调用方负责），类目走 tag，厂商走 family —— 三者互不叠加
-  const tagText = typeof tag === "string" && tag ? tag : categoryTag(category)
+  const baseTag = typeof tag === "string" && tag ? tag : categoryTag(category)
+  // 已有 tag 与 K tag 合并，最多 16 个字符（按码点安全截断）
+  const tagText = [...[kTag, baseTag].filter(Boolean).join(" · ")].slice(0, 16).join("")
   const familyName = typeof family === "string" && family ? family : familyOf(id)
+  // 公开 id 给 magpie 显示与路由；发往上游的 raw id 只放 api.id（见文件顶部映射）
+  const rawApiId = apiId || upstreamIdOf(id)
   return {
     // ── 两条路径共用 ───────────────────────────────────────────────
     id,
@@ -180,7 +265,7 @@ export function modelEntry({ id, name, category = "", tag, family, context, outp
     modalities: { input: ["text"], output: ["text"] },
 
     // ── ② provider.models 路径原样当 Model 用 ──────────────────────
-    api: { id, url: `${API_BASE}/api`, npm: SDK },
+    api: { id: rawApiId, url: `${API_BASE}/api`, npm: SDK },
     capabilities: {
       temperature: true,
       reasoning: true,

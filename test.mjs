@@ -156,7 +156,9 @@ test("loadModels: 解析模型目录", async () => {
   }), { status: 200 })
   const models = await loadModels("tok", mockFetch)
   assert.ok(models.m1)
-  assert.equal(models.m1.name, "模型一")
+  // 显示名必须含公开 id 的字母数字串，否则前端会追加 raw id 小字
+  assert.equal(models.m1.name, "模型一 m1")
+  assert.equal(models.m1.api.id, "m1")
 })
 
 // ─── 工厂契约 ───────────────────────────────────────────────────────────────
@@ -181,22 +183,35 @@ test("config: 声明 provider 与模型", async () => {
   const cfg = { provider: {} }
   p.config(cfg)
   assert.ok(cfg.provider.musicbuddy)
-  // 平台目录里真实的默认文本模型（isDefault=true），不再是早期虚构的 musicbuddy-auto
-  assert.ok(cfg.provider.musicbuddy.models["ds-v4.1-flash-official"])
+  // 平台目录里真实的默认文本模型（isDefault=true），公开 id 带版本
+  assert.ok(cfg.provider.musicbuddy.models["deepseek-v4.1-flash-1214"])
 })
 
 // ─── 契约定形（magpie 0.1.5940 内嵌契约原文） ──────────────────────────────
 // 这一组都是「写错不报错、只是静默少一块能力」的字段，用测试钉死。
 test("契约: config 路径的模型条目读 limit.context，不是 context", () => {
-  const { staticModels, CONTEXT_WINDOW } = C
+  const { staticModels, CONTEXT_WINDOW, CONTEXT_LIMIT_DISPLAY } = C
+  assert.equal(CONTEXT_LIMIT_DISPLAY, 1_000_000)
   for (const [id, m] of Object.entries(staticModels())) {
     assert.equal(m.id, id)
-    assert.equal(m.limit?.context, CONTEXT_WINDOW, `${id} 缺 limit.context —— 窗口传不出去`)
+    // 标准：>= 1,000,000 写 1,000,000（前端显示 1M，不出 1.0M）
+    assert.equal(m.limit?.context, CONTEXT_LIMIT_DISPLAY, `${id} 缺 limit.context —— 窗口传不出去`)
+    assert.ok(CONTEXT_WINDOW >= CONTEXT_LIMIT_DISPLAY)
     assert.ok(m.limit?.output > 0, `${id} 缺 limit.output`)
     // 旧的错名字不能再出现：info() 只读 limit，读不到 context 就当 0
     assert.equal(m.context, undefined)
     assert.equal(m.maxTokens, undefined)
   }
+})
+
+test("契约: 上下文归一（>=1M 写 1,000,000；<1M 保留真实值并带 K tag）", () => {
+  const { modelEntry } = C
+  const big = modelEntry({ id: "x-big", name: "X Big x-big", context: 1_048_576 })
+  assert.equal(big.limit.context, 1_000_000)
+  assert.ok(!/1\.0M/.test(big.tag || ""), `>=1M 不该带 1.0M tag: ${big.tag}`)
+  const small = modelEntry({ id: "x-small", name: "X Small x-small", context: 262_144, category: "text" })
+  assert.equal(small.limit.context, 262_144)
+  assert.match(small.tag || "", /262K/)
 })
 
 test("契约: provider.models 返回值原样当 Model 用，必须有 api + capabilities", () => {
@@ -561,9 +576,14 @@ test("契约: 音乐类模型（category=music）不进 chat 列表", async () =
   }), { status: 200 })
   const models = await loadModels("tok", "acc", mockFetch)
   assert.ok(!models["tme-standard"], "作歌模型不能出现在 chat 目录里")
-  assert.ok(models["ds-v4.1-flash-official"])
+  // 上游 raw id → 公开 id；raw id 留在 api.id，不能再当公开 key
+  assert.ok(models["deepseek-v4.1-flash-1214"])
+  assert.equal(models["ds-v4.1-flash-official"], undefined)
+  assert.equal(models["deepseek-v4.1-flash-1214"].api.id, "ds-v4.1-flash-official")
+  assert.equal(models["deepseek-v4.1-flash-1214"].name, "DeepSeek V4.1 Flash 1214")
   assert.ok(models["versea"])
-  assert.equal(models["ds-v4.1-flash-official"].rate, 0.1)
+  assert.equal(models["versea"].name, "词海 versea")
+  assert.equal(models["deepseek-v4.1-flash-1214"].rate, 0.1)
 })
 
 test("契约: 会话缓存有上限，不会无限攒", async () => {
@@ -715,7 +735,7 @@ test("契约: config 里用户的配置不会被 undefined 抹掉", async () => 
   assert.equal(got.name, "MusicBuddy", "name 被 undefined 覆盖了")
   assert.ok(got.api?.includes("musicbuddy"), "api 被 undefined 覆盖了")
   assert.equal(got.custom, 1, "用户自定义字段丢了")
-  assert.ok(got.models["ds-v4.1-flash-official"])
+  assert.ok(got.models["deepseek-v4.1-flash-1214"])
 })
 
 test("契约: 风控拦截归 400，不归 502（换号重试没用）", async () => {
@@ -777,13 +797,19 @@ test("契约: 算不出分母时返回 null，让调用方退回钱包型", () =
 })
 
 test("契约: 模型按厂商分组，名字不带类目后缀", () => {
-  const { familyOf } = C
-  assert.equal(familyOf("ds-v4.1-flash-official"), "DeepSeek")
+  const { familyOf, staticModels } = C
+  assert.equal(familyOf("deepseek-v4.1-flash-1214"), "DeepSeek")
   assert.equal(familyOf("glm-5.3"), "智谱")
-  assert.equal(familyOf("tokenhub-kimi-k3.1-pro"), "月之暗面")
+  assert.equal(familyOf("glm-5.3-flash"), "智谱")
+  assert.equal(familyOf("kimi-k3.1-pro"), "月之暗面")
+  assert.equal(familyOf("kimi-k2.8-preview"), "月之暗面")
   assert.equal(familyOf("versea"), "腾讯音乐")
+  assert.equal(familyOf("wenqu"), "腾讯音乐")
   // 认不出的不许编，返回空串 ⇒ 条目不写 family
   assert.equal(familyOf("某个没见过的模型"), "")
+  for (const [id, m] of Object.entries(staticModels())) {
+    assert.ok(!/(text|lyrics)/.test(m.name), `${id} 名字不该带类目后缀: ${m.name}`)
+  }
 })
 
 // ─── 多账号隔离 ────────────────────────────────────────────────────────────
@@ -1245,8 +1271,9 @@ test("错误出口: 上游非 2xx 带发往上游的 model_id", async () => {
   }
   try {
     const ld = await p.auth.loader(async () => ({ access: "token:t", metadata: { token: "t", accountId: "9201" } }))
+    // 请求用公开 id：发往上游要映射成 raw id，错误归因带的是 raw id
     const r = await ld.fetch("http://x/v1/chat/completions", {
-      method: "POST", body: JSON.stringify({ model: "ds-v4.1-flash-official", messages: [] }),
+      method: "POST", body: JSON.stringify({ model: "deepseek-v4.1-flash-1214", messages: [] }),
     })
     assert.equal(r.status, 400)
     assert.equal(sent[0], "ds-v4.1-flash-official")
@@ -1273,4 +1300,90 @@ test("错误出口: 流内 RUN_ERROR 与非流式错误带模型 id", async () =
   assert.equal(jsonRes.headers.get("x-magpie-error-model"), "m-json")
   const doc = await jsonRes.json()
   assert.equal(doc.error.model, "m-json")
+})
+
+// ─── 模型命名标准（2026-12-27）─────────────────────────────────────────────
+test("命名标准: 公开 id / api.id / 旧别名分离，显示名含公开 id 字母数字串且不带厂商前缀", () => {
+  const {
+    MODEL_NAMES, UPSTREAM_ID_BY_PUBLIC_ID, PUBLIC_ID_BY_ALIAS,
+    idKey, publicIdOf, upstreamIdOf, catalogPublicId, staticModels,
+  } = C
+  for (const [id, name] of Object.entries(MODEL_NAMES)) {
+    assert.ok(!id.includes("/"), `${id} 公开 id 必须是干净 slug`)
+    assert.ok(!/tokenhub-|-conversation/i.test(id), `${id} 公开 id 不能带渠道前后缀`)
+    assert.ok(idKey(name).includes(idKey(id)), `${id} 显示名 ${name} 不含公开 id 字母数字串`)
+    assert.ok(!/tokenhub-|-conversation/i.test(name), `${id} 显示名带了渠道名: ${name}`)
+    assert.ok(!/[()]/.test(name), `${id} 显示名不要括号注释: ${name}`)
+  }
+  // 公开 id → 上游 raw id 双向分离
+  for (const [pub, raw] of Object.entries(UPSTREAM_ID_BY_PUBLIC_ID)) {
+    assert.ok(MODEL_NAMES[pub], `${pub} 缺显示名`)
+    assert.equal(upstreamIdOf(pub), raw)
+    assert.equal(publicIdOf(raw), pub)
+    assert.equal(catalogPublicId(raw), pub)
+  }
+  // 三个改过名的：公开 id 必须和上游 raw id 不同（不能同名混用）
+  for (const id of ["deepseek-v4.1-flash-1214", "kimi-k3.1-pro", "glm-5.3-flash"]) {
+    assert.notEqual(id, UPSTREAM_ID_BY_PUBLIC_ID[id], `${id} 公开 id 与 raw id 没分开`)
+  }
+  // 旧 id 只作别名：能解析回公开 id，且不等于公开 id
+  for (const [alias, pub] of Object.entries(PUBLIC_ID_BY_ALIAS)) {
+    assert.notEqual(alias, pub, `别名 ${alias} 与公开 id 相同`)
+    assert.equal(publicIdOf(alias), pub)
+    assert.equal(upstreamIdOf(alias), UPSTREAM_ID_BY_PUBLIC_ID[pub])
+  }
+  // 静态兜底表的键都在规范表里，api.id 是对应 raw id
+  for (const [id, m] of Object.entries(staticModels())) {
+    assert.ok(MODEL_NAMES[id], `静态兜底 ${id} 不在规范表`)
+    assert.equal(m.api.id, UPSTREAM_ID_BY_PUBLIC_ID[id], `${id} 的 api.id 应是上游 raw id`)
+  }
+  // 没见过的上游新模型：去渠道前后缀后当公开 id，显示名自动补上 id 字母数字串
+  const fresh = catalogPublicId("tokenhub-new-model-1-conversation")
+  assert.equal(fresh, "new-model-1")
+  assert.equal(C.displayNameFor(fresh, "New Model 1"), "New Model 1")
+  assert.equal(C.displayNameFor(fresh, "新模型"), "新模型 new-model-1")
+})
+
+test("命名标准: 请求用公开 id / 旧别名 / raw id 都映射到上游 raw id，回显归一到公开 id", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  const { threadCache } = _internal
+  threadCache.clear()
+  const sent = []
+  const sse = 'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"ok"}\n\ndata: {"type":"RUN_FINISHED"}\n\n'
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) {
+      return new Response(JSON.stringify({ ok: true, session: { id: "sid-naming" } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    sent.push(JSON.parse(init.body).state.model_id)
+    return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const ld = await p.auth.loader(async () => ({ access: "token:t", metadata: { token: "t", accountId: "9301" } }))
+    const call = (model, stream = false) => ld.fetch("http://x/v1/chat/completions", {
+      method: "POST", body: JSON.stringify({ model, stream, messages: [{ role: "user", content: "hi" }] }),
+    })
+    // 新公开 id → 发 raw id；回显公开 id
+    let r = await call("kimi-k3.1-pro")
+    assert.equal(sent.at(-1), "tokenhub-kimi-k3.1-pro")
+    assert.equal((await r.json()).model, "kimi-k3.1-pro")
+    // 旧别名（= raw id）→ 仍发 raw id；回显归一到规范公开 id
+    r = await call("tokenhub-glm-5.3-flash-conversation")
+    assert.equal(sent.at(-1), "tokenhub-glm-5.3-flash-conversation")
+    assert.equal((await r.json()).model, "glm-5.3-flash")
+    r = await call("ds-v4.1-flash-official")
+    assert.equal(sent.at(-1), "ds-v4.1-flash-official")
+    assert.equal((await r.json()).model, "deepseek-v4.1-flash-1214")
+    // 流式：首帧 model 也是公开 id，发上游 raw id
+    r = await call("deepseek-v4.1-flash-1214", true)
+    assert.equal(sent.at(-1), "ds-v4.1-flash-official")
+    const streamText = await r.text()
+    const first = JSON.parse(streamText.split(/\n\n/)[0].replace(/^data:\s*/, ""))
+    assert.equal(first.model, "deepseek-v4.1-flash-1214")
+  } finally {
+    globalThis.fetch = origFetch
+    threadCache.clear()
+  }
 })
